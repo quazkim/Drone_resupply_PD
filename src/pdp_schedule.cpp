@@ -3,18 +3,32 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <set>
 #include <tuple>
 #include <vector>
 
 bool retimeFixedDroneSchedule(SolutionEncoding& enc, const PDPData& data) {
     struct Edge { int from, to; double lag; };
-    struct Sortie { int event, node, truck, stop, order; };
+    // leg: 1 or 2 within a bounded 2-leg multi-rendezvous trip (1 = standalone/first).
+    // fly: this leg's own incoming flight distance (depot->node for leg 1,
+    // leg1's node->leg2's node for leg 2) -- reused for both the within-trip
+    // chaining edge and the final depot-return math below.
+    struct Sortie { int event, node, truck, stop, order, leg; double fly; };
     std::vector<Edge> edges;
     std::vector<double> earliest(1, 0.0);
     auto variable = [&]() { earliest.push_back(0.0); return int(earliest.size()) - 1; };
     auto edge = [&](int a, int b, double lag) { edges.push_back({a, b, lag}); };
     std::map<int, std::vector<Sortie>> drones;
     std::vector<Sortie> all;
+
+    // Leg 1's rendezvous node for each (drone_id, trip), needed so a leg-2
+    // stop can fly in directly from leg 1's node instead of from the depot.
+    std::map<std::pair<int,int>, int> legOneNode;
+    for (const auto& route : enc)
+        for (const auto& stop : route) {
+            if (stop.fixed_drone_id < 0 || stop.fixed_drone_trip < 1 || stop.packages.empty()) continue;
+            if (stop.drone_leg != 2) legOneNode[{stop.fixed_drone_id, stop.fixed_drone_trip}] = stop.node;
+        }
 
     for (int v = 0; v < int(enc.size()); ++v) {
         if (enc[v].empty() || enc[v].front().node != 0 || enc[v].back().node != 0)
@@ -40,7 +54,15 @@ bool retimeFixedDroneSchedule(SolutionEncoding& enc, const PDPData& data) {
                     stop.fixed_drone_trip < 1) return false;
                 const bool own = std::find(stop.packages.begin(), stop.packages.end(), n)
                                    != stop.packages.end();
-                const double fly = data.droneDistMatrix[0][n];
+                const int leg = stop.drone_leg == 2 ? 2 : 1;
+                double fly;
+                if (leg == 2) {
+                    auto it = legOneNode.find({stop.fixed_drone_id, stop.fixed_drone_trip});
+                    if (it == legOneNode.end() || it->second == n) return false; // no valid leg-1 partner
+                    fly = data.droneDistMatrix[it->second][n];
+                } else {
+                    fly = data.droneDistMatrix[0][n];
+                }
                 const int launch = variable();
                 // Dispatch just in time: no hovering and service before handover
                 // whenever the rendezvous customer's package is already onboard.
@@ -50,24 +72,52 @@ bool retimeFixedDroneSchedule(SolutionEncoding& enc, const PDPData& data) {
                     edge(0, launch, data.readyTimes[pkg]);
                 }
                 edge(launch, depart, fly + data.resupplyTime + (own ? data.truckServiceTime : 0.0));
-                Sortie sortie{launch, n, v, k, stop.fixed_drone_trip};
+                Sortie sortie{launch, n, v, k, stop.fixed_drone_trip, leg, fly};
                 drones[stop.fixed_drone_id].push_back(sortie);
                 all.push_back(sortie);
             }
             previous = depart; previous_node = n;
         }
     }
+    // (truck, stop) of every leg-1 entry that turned out to have a leg-2
+    // partner -- used below to tell a true chain leg 1 apart from a plain
+    // standalone sortie when stamping the final timing fields.
+    std::set<std::pair<int,int>> chainLeg1Keys;
     for (auto& item : drones) {
         auto& sorties = item.second;
         std::sort(sorties.begin(), sorties.end(), [](const Sortie& a, const Sortie& b) {
-            return a.order < b.order;
+            if (a.order != b.order) return a.order < b.order;
+            return a.leg < b.leg; // leg 1 before leg 2 within the same trip
         });
-        for (int k = 0; k < int(sorties.size()); ++k) {
-            if (sorties[k].order != k + 1) return false;
-            if (k == 0) continue; // first sortie is prepared at time zero
-            const auto& p = sorties[k - 1];
-            edge(p.event, sorties[k].event, data.droneDistMatrix[0][p.node] +
-                 data.resupplyTime + data.droneDistMatrix[p.node][0] + data.depotDroneLoadTime);
+        int expectedOrder = 1;
+        const Sortie* prevTripLast = nullptr;
+        for (size_t i = 0; i < sorties.size(); ) {
+            size_t j = i;
+            while (j < sorties.size() && sorties[j].order == sorties[i].order) ++j;
+            const size_t groupSize = j - i;
+            if (sorties[i].order != expectedOrder) return false;
+            if (groupSize == 1) {
+                if (sorties[i].leg != 1) return false;
+            } else if (groupSize == 2) {
+                if (sorties[i].leg != 1 || sorties[i + 1].leg != 2) return false;
+                // Within-trip chaining: leg 2 departs directly after leg 1's
+                // handover finishes -- no depot return, no reload in between.
+                edge(sorties[i].event, sorties[i + 1].event,
+                     sorties[i].fly + data.resupplyTime);
+                chainLeg1Keys.insert({sorties[i].truck, sorties[i].stop});
+            } else {
+                return false; // bounded to at most 2 legs per trip
+            }
+            if (prevTripLast != nullptr) {
+                // Time for the drone to finish its previous trip's last leg,
+                // fly home, and reload before this trip's first leg launches.
+                edge(prevTripLast->event, sorties[i].event,
+                     prevTripLast->fly + data.resupplyTime +
+                     data.droneDistMatrix[prevTripLast->node][0] + data.depotDroneLoadTime);
+            }
+            prevTripLast = &sorties[j - 1];
+            expectedOrder++;
+            i = j;
         }
     }
     // Difference constraints. Unlike a greedy truck-by-truck allocation, this
@@ -84,10 +134,16 @@ bool retimeFixedDroneSchedule(SolutionEncoding& enc, const PDPData& data) {
         if (!changed) {
             for (const auto& s : all) {
                 auto& stop = enc[s.truck][s.stop];
+                stop.drone_leg = s.leg;
                 stop.fixed_drone_depart = earliest[s.event];
-                stop.fixed_drone_arrive = earliest[s.event] + data.droneDistMatrix[0][s.node];
-                stop.fixed_drone_return = stop.fixed_drone_arrive + data.resupplyTime +
-                                          data.droneDistMatrix[s.node][0];
+                stop.fixed_drone_arrive = earliest[s.event] + s.fly;
+                // Leg 1 of a chain does not fly home -- it heads to leg 2 right
+                // after handover; only a standalone sortie or a trip's last leg
+                // actually returns to the depot.
+                const bool isChainLeg1 = chainLeg1Keys.count({s.truck, s.stop}) > 0;
+                stop.fixed_drone_return = isChainLeg1
+                    ? stop.fixed_drone_arrive + data.resupplyTime
+                    : stop.fixed_drone_arrive + data.resupplyTime + data.droneDistMatrix[s.node][0];
             }
             return true;
         }

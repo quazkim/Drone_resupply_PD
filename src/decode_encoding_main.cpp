@@ -49,13 +49,14 @@ int main(int argc, char* argv[]) {
             std::vector<int> packages;
             int fixedDrone = -1;
             int fixedTrip = -1;
+            int fixedLeg = -1;
             double fixedDepart = -1.0;
             double fixedArrive = -1.0;
             double fixedReturn = -1.0;
             std::string token;
             while (row >> token) {
                 if (token == "DRONE") {
-                    row >> fixedDrone >> fixedTrip;
+                    row >> fixedDrone >> fixedTrip >> fixedLeg;
                     row >> fixedDepart >> fixedArrive >> fixedReturn;
                     break;
                 }
@@ -64,6 +65,7 @@ int main(int argc, char* argv[]) {
             current->emplace_back(node, std::move(packages));
             current->back().fixed_drone_id = fixedDrone;
             current->back().fixed_drone_trip = fixedTrip;
+            current->back().drone_leg = fixedLeg;
             current->back().fixed_drone_depart = fixedDepart;
             current->back().fixed_drone_arrive = fixedArrive;
             current->back().fixed_drone_return = fixedReturn;

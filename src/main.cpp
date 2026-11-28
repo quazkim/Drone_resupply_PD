@@ -26,8 +26,11 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "pdp_ga.h"         // extractCustomerRoutes
 #include "pdp_init.h"       // initStructuredPopulationPDP
@@ -42,15 +45,35 @@ using namespace std;
 
 static void writeEncodingFile(const string& path, const PDPSolution& sol) {
     SolutionEncoding encoded = sol.encoded_routes;
+    // Canonical per-drone sortie numbers, derived purely from chronological
+    // order so the text format is reproducible regardless of how an upstream
+    // search layer happened to label trips internally. A bounded 2-leg chain
+    // (two events sharing the same drone_id + trip_id) must get ONE shared
+    // number, not two, or the chain linkage would be lost on write-out.
+    map<pair<int,int>, vector<int>> grouped; // (drone_id, trip key) -> event indices
+    for (int e = 0; e < (int)sol.resupply_events.size(); ++e) {
+        const auto& ev = sol.resupply_events[e];
+        const int tripKey = ev.trip_id >= 0 ? ev.trip_id : -(e + 1); // unknown trip_id: own group
+        grouped[{ev.drone_id, tripKey}].push_back(e);
+    }
+    struct Group { int drone_id; double depart; vector<int> events; };
+    vector<Group> groups;
+    for (auto& kv : grouped) {
+        double d = numeric_limits<double>::infinity();
+        for (int e : kv.second) d = min(d, sol.resupply_events[e].drone_depart_time);
+        groups.push_back({kv.first.first, d, kv.second});
+    }
+    sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) {
+        if (a.drone_id != b.drone_id) return a.drone_id < b.drone_id;
+        return a.depart < b.depart;
+    });
     vector<int> sortie(sol.resupply_events.size(), 0);
-    for (int d = 0; d < (int)sol.drone_completion_times.size(); ++d) {
-        vector<int> ids;
-        for (int e = 0; e < (int)sol.resupply_events.size(); ++e)
-            if (sol.resupply_events[e].drone_id == d) ids.push_back(e);
-        sort(ids.begin(), ids.end(), [&](int a, int b) {
-            return sol.resupply_events[a].drone_depart_time < sol.resupply_events[b].drone_depart_time;
-        });
-        for (int r = 0; r < (int)ids.size(); ++r) sortie[ids[r]] = r + 1;
+    {
+        map<int,int> counter;
+        for (auto& g : groups) {
+            const int n = ++counter[g.drone_id];
+            for (int e : g.events) sortie[e] = n;
+        }
     }
     for (int e = 0; e < (int)sol.resupply_events.size(); ++e) {
         const auto& ev = sol.resupply_events[e];
@@ -59,6 +82,7 @@ static void writeEncodingFile(const string& path, const PDPSolution& sol) {
                 st.fixed_drone_id < 0) {
                 st.fixed_drone_id = ev.drone_id;
                 st.fixed_drone_trip = sortie[e];
+                st.drone_leg = ev.leg_index;
                 st.fixed_drone_depart = ev.drone_depart_time;
                 st.fixed_drone_arrive = ev.drone_arrive_time;
                 st.fixed_drone_return = ev.drone_return_time;
@@ -76,6 +100,7 @@ static void writeEncodingFile(const string& path, const PDPSolution& sol) {
             for (int pkg : st.packages) out << " " << pkg;
             if (st.fixed_drone_id >= 0) {
                 out << " DRONE " << st.fixed_drone_id << " " << st.fixed_drone_trip
+                    << " " << (st.drone_leg > 0 ? st.drone_leg : 1)
                     << " " << st.fixed_drone_depart << " " << st.fixed_drone_arrive
                     << " " << st.fixed_drone_return;
             }

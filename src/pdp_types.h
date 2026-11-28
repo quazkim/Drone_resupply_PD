@@ -35,6 +35,7 @@ struct RouteStop {
     vector<int> packages;         // depot-load packages if node==0; drone-resupply packages if node>0
     int fixed_drone_id = -1;      // Optional MILP validation metadata
     int fixed_drone_trip = -1;    // 1-based sortie order for fixed_drone_id
+    int drone_leg = -1;           // 1-based position within a (bounded 2-leg) multi-rendezvous trip; -1 = not drone-serviced
     double fixed_drone_depart = -1.0;
     double fixed_drone_arrive = -1.0;
     double fixed_drone_return = -1.0;
@@ -186,6 +187,8 @@ struct ResupplyEvent {
     int resupply_point;            // Rendezvous node h (a customer node)
     int drone_id;                  // Drone ID
     int truck_id;                  // Truck ID
+    int leg_index = 1;             // 1 or 2 within a bounded 2-leg multi-rendezvous trip (1 = single-rendezvous)
+    int trip_id = -1;              // Shared id across both legs of one physical flight (-1 = unknown/standalone)
     double drone_depart_time;      // Time when drone departs from depot
     double drone_arrive_time;      // Time when drone arrives at resupply point
     double truck_arrive_time;      // Time when truck arrives at resupply point

@@ -594,6 +594,61 @@ date: một kiện chỉ được nạp (ở bất kỳ cơ chế nào) sau th�
     đầy đủ nếu giải được).
 \end{enumerate}
 
+\subsection{Mở rộng: Multi-rendezvous có giới hạn 2 chặng}
+\label{sec:multi-rendezvous}
+
+Mô hình ở trên (và toàn bộ phần \ref{sec:algorithm} trước mục này) chỉ hỗ trợ
+\textbf{one-rendezvous}: mỗi chuyến bay drone gặp đúng một truck tại một điểm rồi
+quay lại depot. Tran et al. (2026) -- VRP-MRDR -- chỉ ra rằng cho phép một chuyến
+bay drone \textbf{tiếp tế tuần tự nhiều truck} (không quay lại depot giữa chừng)
+có thể giảm đáng kể thời gian hoàn thành so với ràng buộc one-rendezvous. Để có thể
+so sánh trực tiếp với VRP-MRDR (mục tiêu 4.3), \texttt{pdp\_lsp.cpp} được mở rộng
+hỗ trợ \textbf{chuỗi tối đa 2 chặng} (bounded 2-leg chain) -- không tổng quát hoá
+đầy đủ như bài báo gốc (vốn không giới hạn số chặng), vì mô hình tổng quát đòi hỏi
+một CP-SAT dạng định tuyến con (successor variables + loại bỏ chu trình con) phức
+tạp hơn hẳn; giới hạn 2 chặng vẫn thể hiện đúng bản chất cốt lõi (multi- so với
+single-rendezvous) với chi phí triển khai/kiểm chứng thấp hơn nhiều.
+
+\paragraph{Mô hình CP-SAT.} Với mỗi cặp slot RS $(s_1, s_2)$ ($s_1 \neq s_2$) mà
+tổng thời gian bay cả chuyến ($\text{depot}\to h_{s_1}\to h_{s_2}\to\text{depot}$,
+gồm cả 2 lần handover) không vượt quá độ bền drone, một biến nhị phân mới
+$\text{chain}_{s_1,s_2}$ được thêm vào mô hình, biểu diễn ``slot $s_2$ là chặng 2
+của cùng một chuyến bay có chặng 1 là slot $s_1$''. Mỗi slot $s$ phân rã thành đúng
+một trong ba vai trò khi \texttt{active}: độc lập (\texttt{standalone}), chặng 1 của
+một chuỗi, hoặc chặng 2 của một chuỗi -- ràng buộc bằng một đẳng thức tuyến tính đơn
+giản (tổng ba biến vai trò bằng biến \texttt{active} của slot). Khi
+$\text{chain}_{s_1,s_2}=1$:
+\begin{itemize}
+    \item \textbf{Tải trọng gộp}: tổng khối lượng hàng của cả hai chặng phải
+    $\le$ sức chứa drone (thay vì kiểm tra riêng từng chặng);
+    \item \textbf{Không quay lại depot giữa chặng}: thời điểm drone đến chặng 2
+    được tính trực tiếp từ thời điểm khởi hành chặng 1 cộng đường bay
+    chặng-1$\to$chặng-2 (không qua depot);
+    \item \textbf{Độ bền tích luỹ}: toàn bộ chuyến (không reset ở chặng 2) phải
+    $\le$ độ bền drone;
+    \item \textbf{Phục vụ drone (cumulative)}: một khoảng bận duy nhất
+    $[\text{dep}(s_1), \text{ret}(s_2)]$ thay cho hai khoảng độc lập, vẫn dùng
+    chung ràng buộc \texttt{AddCumulative(numDrones)} như slot độc lập.
+\end{itemize}
+Vì CP-SAT làm việc trên lưới rời rạc hoá, nghiệm được \texttt{retimeFixedDroneSchedule}
+(đồ thị ràng buộc sai phân, Bellman--Ford) và \texttt{decode\_solution} tái định thời
+và kiểm chứng lại bằng số thực chính xác trước khi được chấp nhận -- cả hai hàm này
+đều được tổng quát hoá để nhận biết ranh giới chuỗi (chặng 2 bay thẳng từ node của
+chặng 1, không qua depot, không có \texttt{depotDroneLoadTime} giữa hai chặng).
+
+\paragraph{Kiểm chứng.} Vì multi-rendezvous chỉ là một \emph{lựa chọn thêm}
+(standalone luôn vẫn khả thi), phần mở rộng không thể làm $C_{\max}$ tệ hơn so với
+one-rendezvous thuần. Việc này được xác nhận bằng một test riêng
+(\texttt{tests/pdp\_lsp\_capacity\_test.cpp}): với 2 truck khác nhau (nên không thể
+``gộp'' hai kiện vào cùng một vị trí truck như one-rendezvous vẫn làm được) và chỉ 1
+drone, nghiệm tối ưu CP-SAT bắt buộc phải dùng chuỗi 2 chặng để đạt $C_{\max}$ thấp
+nhất; test xác nhận \texttt{drone\_leg=2} xuất hiện trong nghiệm trả về và giá trị
+mục tiêu khớp với chuỗi (thấp hơn chiến lược độc lập 2 chuyến tuần tự). Trên các bộ
+instance 10--20 khách thực tế (budget tìm kiếm vài chục giây), chuỗi 2 chặng hiếm khi
+được kích hoạt trong thực nghiệm sơ bộ -- số lượng cặp slot tăng theo $O(n^2)$ khiến
+mỗi lần gọi CP-SAT chậm hơn, nên trong ngân sách thời gian ngắn ít có cơ hội khám phá
+lợi ích của việc gộp chặng; đây là giới hạn hiệu năng đã biết, không phải lỗi mô hình.
+
 \subsection{ALNS escape (thoát cục bộ)}
 
 \begin{algorithm}[H]

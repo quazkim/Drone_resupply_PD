@@ -1,10 +1,12 @@
 #include "pdp_fitness.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <set>
 #include <unordered_set>
@@ -64,7 +66,11 @@ static DroneTry tryAssignDroneTrip(const PDPData& data,
                                   int rendezvous,
                                   const vector<int>& packages,
                                   double truck_sync_time,
-                                  const RouteStop* fixed_stop = nullptr) {
+                                  const RouteStop* fixed_stop = nullptr,
+                                  bool is_chain_member = false,
+                                  int chain_origin_node = -1,
+                                  double chain_total_demand = -1.0,
+                                  double chain_total_flight_time = -1.0) {
     DroneTry best;
     best.feasible = false;
 
@@ -74,11 +80,15 @@ static DroneTry tryAssignDroneTrip(const PDPData& data,
         totalDemand += packageWeight(data, p);
         maxRelease = max(maxRelease, packageRelease(data, p));
     }
-    if (totalDemand > (double)data.getDroneCapacity() + 1e-9) {
+    const double demandForCapacityCheck = chain_total_demand >= 0.0 ? chain_total_demand : totalDemand;
+    if (demandForCapacityCheck > (double)data.getDroneCapacity() + 1e-9) {
         return best;
     }
 
-    const double flyOut = droneTravelMinutes(data, data.depotIndex, rendezvous);
+    // Leg 2 of a bounded 2-leg chain flies in directly from leg 1's rendezvous
+    // node instead of from the depot (no depot return between legs).
+    const int flyOrigin = chain_origin_node >= 0 ? chain_origin_node : data.depotIndex;
+    const double flyOut = droneTravelMinutes(data, flyOrigin, rendezvous);
     const double flyBack = droneTravelMinutes(data, rendezvous, data.depotIndex);
     if (!isfinite(flyOut) || !isfinite(flyBack)) {
         return best;
@@ -94,6 +104,8 @@ static DroneTry tryAssignDroneTrip(const PDPData& data,
         ev.resupply_point = rendezvous;
         ev.drone_id = d;
         ev.truck_id = truck_id;
+        ev.leg_index = (fixed_stop != nullptr && fixed_stop->drone_leg > 0) ? fixed_stop->drone_leg : 1;
+        ev.trip_id = (fixed_stop != nullptr) ? fixed_stop->fixed_drone_trip : -1;
 
         const bool fixedTiming = fixed_stop != nullptr &&
             fixed_stop->fixed_drone_depart >= 0.0;
@@ -123,10 +135,18 @@ static DroneTry tryAssignDroneTrip(const PDPData& data,
 
         const double truck_wait = max(0.0, ev.drone_arrive_time - truck_sync_time);
 
-        const bool enduranceOK = (ev.total_flight_time <= data.droneEndurance + 1e-9);
+        // For a chain member, endurance covers the whole trip (depot..leg1..leg2..depot),
+        // not this leg's own depot-relative flight; the whole-trip figure is checked
+        // once (computed from both legs' retimed stamps) rather than re-derived per leg.
+        const bool enduranceOK = chain_total_flight_time >= 0.0
+            ? (chain_total_flight_time <= data.droneEndurance + 1e-9)
+            : (ev.total_flight_time <= data.droneEndurance + 1e-9);
         const bool waitOK = (truck_wait <= data.allowedWait + 1e-9);
 
-        const bool timingOK = !fixedTiming || (
+        // The per-leg depot-relative consistency re-check only applies to a
+        // standalone (non-chain) sortie; a chain leg's physical timing was
+        // already independently verified by the trip-level retiming pass.
+        const bool timingOK = is_chain_member || !fixedTiming || (
             ev.drone_depart_time + 1e-6 >= maxRelease &&
             fabs(ev.drone_arrive_time - ev.drone_depart_time - flyOut) <= 1e-5 &&
             ev.drone_return_time + 1e-6 >= ev.resupply_end_time + flyBack);
@@ -175,6 +195,34 @@ PDPSolution decode_solution(const SolutionEncoding& encoded, const PDPData& data
 
     // Drones are prepared at time zero; turnaround applies between sorties.
     vector<double> droneAvail(data.numDrones, -data.depotDroneLoadTime);
+
+    // Precompute bounded (<=2-leg) multi-rendezvous trip aggregates, keyed by
+    // (fixed_drone_id, fixed_drone_trip). A trip with both drone_leg==1 and
+    // drone_leg==2 members is a chain; a trip with only one member is an
+    // ordinary standalone (single-rendezvous) sortie and is left untouched.
+    struct ChainAgg { double total_demand = 0.0; double total_flight_time = -1.0; int leg1_node = -1; };
+    std::map<pair<int,int>, ChainAgg> chainMap;
+    {
+        std::map<pair<int,int>, std::array<const RouteStop*, 2>> chainLegs;
+        for (const Route& r : encoded)
+            for (const RouteStop& st : r) {
+                if (st.fixed_drone_id < 0 || st.fixed_drone_trip < 0 || st.packages.empty()) continue;
+                const int li = st.drone_leg == 2 ? 1 : 0;
+                chainLegs[{st.fixed_drone_id, st.fixed_drone_trip}][li] = &st;
+            }
+        for (auto& kv : chainLegs) {
+            const RouteStop* l1 = kv.second[0];
+            const RouteStop* l2 = kv.second[1];
+            if (!l1 || !l2) continue; // only one leg present -> standalone, not a chain
+            ChainAgg agg;
+            agg.leg1_node = l1->node;
+            for (int p : l1->packages) agg.total_demand += packageWeight(data, p);
+            for (int p : l2->packages) agg.total_demand += packageWeight(data, p);
+            if (l1->fixed_drone_depart >= 0.0 && l2->fixed_drone_return >= 0.0)
+                agg.total_flight_time = l2->fixed_drone_return - l1->fixed_drone_depart;
+            chainMap[kv.first] = agg;
+        }
+    }
 
     auto addPenalty = [&](double p, const string& msg) {
         sol.totalPenalty += p;
@@ -362,8 +410,21 @@ PDPSolution decode_solution(const SolutionEncoding& encoded, const PDPData& data
                 }
 
                 const RouteStop* fixedStop = st.fixed_drone_id >= 0 ? &st : nullptr;
+                bool isChain = false;
+                int chainOrigin = -1;
+                double chainDemand = -1.0, chainFlight = -1.0;
+                if (fixedStop != nullptr && fixedStop->drone_leg > 0) {
+                    auto it = chainMap.find({fixedStop->fixed_drone_id, fixedStop->fixed_drone_trip});
+                    if (it != chainMap.end()) {
+                        isChain = true;
+                        chainDemand = it->second.total_demand;
+                        chainFlight = it->second.total_flight_time;
+                        if (fixedStop->drone_leg == 2) chainOrigin = it->second.leg1_node;
+                    }
+                }
                 DroneTry best = tryAssignDroneTrip(
-                    data, droneAvail, k, i, st.packages, truck_sync_time, fixedStop);
+                    data, droneAvail, k, i, st.packages, truck_sync_time, fixedStop,
+                    isChain, chainOrigin, chainDemand, chainFlight);
                 if (!best.feasible) {
                     addPenalty(1e4, "Infeasible drone trip (capacity/endurance/wait)");
                     return;
@@ -466,8 +527,8 @@ void print_decoded_routes(const PDPSolution& sol, const PDPData& data) {
     }
 
     cout << "\n[DRONE TRIPS]\n";
-    for (const auto& ev : sol.resupply_events) {
-        cout << "Drone " << ev.drone_id << " -> h=" << ev.resupply_point << " packages={";
+    auto printEvent = [&](const ResupplyEvent& ev, const char* legTag) {
+        cout << "Drone " << ev.drone_id << legTag << " -> h=" << ev.resupply_point << " packages={";
         for (size_t i = 0; i < ev.customer_ids.size(); ++i) {
             cout << ev.customer_ids[i] << (i + 1 < ev.customer_ids.size() ? "," : "");
         }
@@ -476,5 +537,26 @@ void print_decoded_routes(const PDPSolution& sol, const PDPData& data) {
              << " start=" << ev.resupply_start_time
              << " end=" << ev.resupply_end_time
              << " ret=" << ev.drone_return_time << "\n";
+    };
+    // Group chained (bounded 2-leg) trips onto adjacent output lines; a
+    // standalone sortie (leg_index==1, no matching leg 2 for its trip_id)
+    // prints exactly as before.
+    unordered_set<size_t> printedAsLeg2;
+    for (size_t idx = 0; idx < sol.resupply_events.size(); ++idx) {
+        if (printedAsLeg2.count(idx)) continue;
+        const ResupplyEvent& ev = sol.resupply_events[idx];
+        if (ev.leg_index != 1 || ev.trip_id < 0) { printEvent(ev, ""); continue; }
+        size_t leg2Idx = sol.resupply_events.size();
+        for (size_t j = 0; j < sol.resupply_events.size(); ++j) {
+            const auto& other = sol.resupply_events[j];
+            if (j != idx && other.drone_id == ev.drone_id && other.trip_id == ev.trip_id && other.leg_index == 2) {
+                leg2Idx = j;
+                break;
+            }
+        }
+        if (leg2Idx == sol.resupply_events.size()) { printEvent(ev, ""); continue; }
+        printEvent(ev, " [leg 1/2]");
+        printEvent(sol.resupply_events[leg2Idx], " [leg 2/2]");
+        printedAsLeg2.insert(leg2Idx);
     }
 }

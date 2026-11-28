@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <unordered_map>
 #include <tuple>
 #include <vector>
@@ -181,14 +182,15 @@ LSPResult solveLSP(const PDPData& data,
     // ---- Drone (RS) slot variables ----
     struct SlotVars { BoolVar active; IntVar dr_dep, dr_arr, dr_ret; };
     std::vector<SlotVars> svars(total_rs + 1); // indexed by gslot_rs
+    std::vector<int> slot_truck(total_rs + 1, -1), slot_pos(total_rs + 1, -1);
     for (int v = 0; v < nT; ++v) {
         int m = (int)vrp[v].size();
         for (int k = 0; k < m; ++k) {
             int s         = gslot_rs(v, k);
+            slot_truck[s] = v; slot_pos[s] = k;
             int node      = vrp[v][k];
             int64_t fly_out  = sc(data.droneDistMatrix[0][node]);
             int64_t fly_back = sc(data.droneDistMatrix[node][0]);
-            int64_t load_t   = sc(data.depotDroneLoadTime);
             int64_t resup_t  = sc(data.resupplyTime);
             int64_t endur    = sc(data.droneEndurance);
 
@@ -197,7 +199,12 @@ LSPResult solveLSP(const PDPData& data,
             svars[s].dr_arr  = cp.NewIntVar({0, INF_T});
             svars[s].dr_ret  = cp.NewIntVar({0, INF_T});
 
-            cp.AddEquality(svars[s].dr_arr, svars[s].dr_dep + fly_out);
+            // dr_ret always means "this slot's own handover finishes, then the
+            // drone flies the distance back toward the depot" -- correct as-is
+            // for a standalone sortie or a chain's leg 2 (which really does fly
+            // home); for a chain's leg 1 this value is simply unused/irrelevant
+            // for feasibility (the chaining equality below drives leg 2's dr_arr
+            // directly from leg 1's dr_dep instead).
             cp.AddEquality(svars[s].dr_ret, svars[s].dr_arr + resup_t + fly_back);
 
             if (fly_out + resup_t + fly_back > endur)
@@ -205,25 +212,106 @@ LSPResult solveLSP(const PDPData& data,
         }
     }
 
+    // ---- Bounded 2-leg multi-rendezvous chaining ----
+    // standalone[s]      : slot s is an independent single-rendezvous sortie (today's model).
+    // chain_next[{s1,s2}]: slot s2 is leg 2 of the same physical flight whose leg 1 is slot s1
+    //                      (drone goes depot -> node(s1) -> node(s2) -> depot, one payload).
+    std::vector<BoolVar> standalone(total_rs + 1);
+    std::map<std::pair<int,int>, BoolVar> chain_next;
+    std::vector<std::vector<int>> chain_out(total_rs + 1), chain_in(total_rs + 1);
+    std::vector<LinearExpr> chain_wt(total_rs + 1); // per-slot package-weight sum, for chain capacity
+    for (int s = 1; s <= total_rs; ++s) {
+        standalone[s] = cp.NewBoolVar();
+        LinearExpr wt;
+        for (int i = 0; i < nP; ++i) {
+            if (pkgs[i].truck != slot_truck[s] || pkgs[i].pos < slot_pos[s]) continue;
+            BoolVar b = cp.NewBoolVar();
+            cp.AddEquality(assign[i], s).OnlyEnforceIf(b);
+            cp.AddNotEqual(assign[i], s).OnlyEnforceIf(b.Not());
+            wt += LinearExpr::Term(b, pkgs[i].demand);
+        }
+        chain_wt[s] = wt;
+    }
+    for (int s1 = 1; s1 <= total_rs; ++s1) {
+        const int node1 = vrp[slot_truck[s1]][slot_pos[s1]];
+        for (int s2 = 1; s2 <= total_rs; ++s2) {
+            if (s1 == s2) continue;
+            const int node2 = vrp[slot_truck[s2]][slot_pos[s2]];
+            const double leg = data.droneDistMatrix[0][node1] + data.resupplyTime +
+                               data.droneDistMatrix[node1][node2] + data.resupplyTime +
+                               data.droneDistMatrix[node2][0];
+            if (!std::isfinite(leg) || leg > data.droneEndurance + 1e-9) continue; // prune infeasible pairs
+            BoolVar b = cp.NewBoolVar();
+            chain_next[{s1, s2}] = b;
+            chain_out[s1].push_back(s2);
+            chain_in[s2].push_back(s1);
+        }
+    }
+    std::vector<BoolVar> not_leg2(total_rs + 1);
+    for (int s = 1; s <= total_rs; ++s) {
+        LinearExpr is_leg1_of_chain; // sum of chain_next[{s,*}]: s used as leg 1 of some chain
+        for (int s2 : chain_out[s]) is_leg1_of_chain += LinearExpr::Term(chain_next[{s, s2}], 1);
+        LinearExpr is_leg2_of_chain; // sum of chain_next[{*,s}]: s used as leg 2 of some chain
+        for (int s1 : chain_in[s]) is_leg2_of_chain += LinearExpr::Term(chain_next[{s1, s}], 1);
+
+        cp.AddEquality(LinearExpr::Term(standalone[s], 1) + is_leg1_of_chain + is_leg2_of_chain,
+                       svars[s].active);
+
+        not_leg2[s] = cp.NewBoolVar();
+        cp.AddEquality(not_leg2[s], LinearExpr::Term(standalone[s], 1) + is_leg1_of_chain);
+
+        // Standalone or leg 1: incoming flight is from the depot (today's formula).
+        const int node = vrp[slot_truck[s]][slot_pos[s]];
+        cp.AddEquality(svars[s].dr_arr, svars[s].dr_dep + sc(data.droneDistMatrix[0][node]))
+          .OnlyEnforceIf(not_leg2[s]);
+    }
+    for (auto& kv : chain_next) {
+        const int s1 = kv.first.first, s2 = kv.first.second;
+        const int node1 = vrp[slot_truck[s1]][slot_pos[s1]];
+        const int node2 = vrp[slot_truck[s2]][slot_pos[s2]];
+        // Leg 2 flies in directly from leg 1's node -- no depot return in between.
+        cp.AddEquality(svars[s2].dr_arr,
+            svars[s1].dr_dep + sc(data.droneDistMatrix[0][node1]) + sc(data.resupplyTime) +
+            sc(data.droneDistMatrix[node1][node2]))
+          .OnlyEnforceIf(kv.second);
+        // Combined payload (both legs loaded together at the depot) within capacity.
+        cp.AddLessOrEqual(chain_wt[s1] + chain_wt[s2], DRONE_CAP).OnlyEnforceIf(kv.second);
+        // Leg 2's packages must already be released by the time the combined
+        // flight actually leaves the depot (leg 1's departure), not by some
+        // fictitious later "departure" time for leg 2 alone.
+        for (int i = 0; i < nP; ++i) {
+            if (pkgs[i].truck != slot_truck[s2] || pkgs[i].pos < slot_pos[s2]) continue;
+            BoolVar at_s2 = cp.NewBoolVar();
+            cp.AddEquality(assign[i], s2).OnlyEnforceIf(at_s2);
+            cp.AddNotEqual(assign[i], s2).OnlyEnforceIf(at_s2.Not());
+            cp.AddGreaterOrEqual(svars[s1].dr_dep, pkgs[i].release).OnlyEnforceIf({at_s2, kv.second});
+        }
+    }
+
     // ---- Drone serialization: at most numDrones trips simultaneously (cumulative) ----
-    // Each active RS slot occupies 1 drone from dr_dep to dr_ret.
-    // Using optional fixed-size interval vars + cumulative constraint.
+    // A standalone slot occupies one drone from dr_dep to dr_ret, as before. A
+    // chained pair occupies one drone for the whole combined flight instead of
+    // two separate intervals (duration is fixed given which pair is chosen).
     {
         std::vector<IntervalVar> drone_ivars;
-        for (int v = 0; v < nT; ++v) {
-            int m = (int)vrp[v].size();
-            for (int k = 0; k < m; ++k) {
-                int s         = gslot_rs(v, k);
-                int node      = vrp[v][k];
-                int64_t dur   = sc(data.droneDistMatrix[0][node])
-                              + sc(data.resupplyTime)
-                              + sc(data.droneDistMatrix[node][0])
-                              + sc(data.depotDroneLoadTime);
-                // Optional interval: [dr_dep, dr_dep+dur]  present iff active
-                IntervalVar iv = cp.NewOptionalFixedSizeIntervalVar(
-                    svars[s].dr_dep, dur, svars[s].active);
-                drone_ivars.push_back(iv);
-            }
+        for (int s = 1; s <= total_rs; ++s) {
+            const int node = vrp[slot_truck[s]][slot_pos[s]];
+            int64_t dur   = sc(data.droneDistMatrix[0][node])
+                          + sc(data.resupplyTime)
+                          + sc(data.droneDistMatrix[node][0])
+                          + sc(data.depotDroneLoadTime);
+            drone_ivars.push_back(cp.NewOptionalFixedSizeIntervalVar(
+                svars[s].dr_dep, dur, standalone[s]));
+        }
+        for (auto& kv : chain_next) {
+            const int s1 = kv.first.first, s2 = kv.first.second;
+            const int node1 = vrp[slot_truck[s1]][slot_pos[s1]];
+            const int node2 = vrp[slot_truck[s2]][slot_pos[s2]];
+            int64_t dur = sc(data.droneDistMatrix[0][node1]) + sc(data.resupplyTime)
+                        + sc(data.droneDistMatrix[node1][node2]) + sc(data.resupplyTime)
+                        + sc(data.droneDistMatrix[node2][0]) + sc(data.depotDroneLoadTime);
+            drone_ivars.push_back(cp.NewOptionalFixedSizeIntervalVar(
+                svars[s1].dr_dep, dur, kv.second));
         }
         if (!drone_ivars.empty()) {
             // Demand = 1 per trip; capacity = numDrones
@@ -592,13 +680,32 @@ LSPResult solveLSP(const PDPData& data,
 
         r.push_back(RouteStop(0)); // final depot return
     }
-    struct Selected { int truck, position, slot; int64_t departure; };
+    // A "selected" entry represents one whole physical flight: either a
+    // standalone slot, or a chained pair collapsed into a single combined
+    // entry (departure = leg 1's dr_dep, release = leg 2's dr_ret + reload).
+    struct Selected {
+        int truck, position, slot; int64_t departure, release;
+        bool is_chain; int partner_truck, partner_position;
+    };
     std::vector<Selected> selected;
+    for (auto& kv : chain_next) {
+        if (!SolutionBooleanValue(response, kv.second)) continue;
+        const int s1 = kv.first.first, s2 = kv.first.second;
+        selected.push_back({slot_truck[s1], slot_pos[s1], s1,
+            SolutionIntegerValue(response, svars[s1].dr_dep),
+            SolutionIntegerValue(response, svars[s2].dr_ret) + sc(data.depotDroneLoadTime),
+            true, slot_truck[s2], slot_pos[s2]});
+    }
     for (int v = 0; v < nT; ++v)
         for (int k = 0; k < (int)vrp[v].size(); ++k) {
             int slot = gslot_rs(v, k);
-            if (SolutionBooleanValue(response, svars[slot].active))
-                selected.push_back({v, k, slot, SolutionIntegerValue(response, svars[slot].dr_dep)});
+            // A slot that is leg 1 or leg 2 of a chain is already represented
+            // by the combined entry above; only standalone slots are added here.
+            if (SolutionBooleanValue(response, standalone[slot]))
+                selected.push_back({v, k, slot,
+                    SolutionIntegerValue(response, svars[slot].dr_dep),
+                    SolutionIntegerValue(response, svars[slot].dr_ret) + sc(data.depotDroneLoadTime),
+                    false, -1, -1});
         }
     std::sort(selected.begin(), selected.end(), [](const Selected& a, const Selected& b) {
         return std::tie(a.departure, a.truck, a.position) < std::tie(b.departure, b.truck, b.position);
@@ -611,14 +718,26 @@ LSPResult solveLSP(const PDPData& data,
         for (int i = 0; i < data.numDrones; ++i)
             if (available[i] <= choice.departure && (d < 0 || available[i] < available[d])) d = i;
         if (d < 0) { colored = false; break; }
-        const int node = vrp[choice.truck][choice.position];
-        available[d] = SolutionIntegerValue(response, svars[choice.slot].dr_ret) + sc(data.depotDroneLoadTime);
+        available[d] = choice.release;
+        const int trip = ++sortie_number[d];
+        const int node1 = vrp[choice.truck][choice.position];
         for (auto& st : enc[choice.truck])
-            if (st.node == node && !st.packages.empty()) {
+            if (st.node == node1 && !st.packages.empty() && st.fixed_drone_id < 0) {
                 st.fixed_drone_id = d;
-                st.fixed_drone_trip = ++sortie_number[d];
+                st.fixed_drone_trip = trip;
+                st.drone_leg = 1;
                 break;
             }
+        if (choice.is_chain) {
+            const int node2 = vrp[choice.partner_truck][choice.partner_position];
+            for (auto& st : enc[choice.partner_truck])
+                if (st.node == node2 && !st.packages.empty() && st.fixed_drone_id < 0) {
+                    st.fixed_drone_id = d;
+                    st.fixed_drone_trip = trip;
+                    st.drone_leg = 2;
+                    break;
+                }
+        }
     }
     // Re-solve the fixed precedence graph using the original floating-point
     // distances. CP-SAT grid rounding never certifies a physically infeasible UB.
