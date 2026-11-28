@@ -21,6 +21,12 @@ def build_paper_milp(inst, Model, time_limit=3600, log_output=True):
     mdl = Model(name="paper_vrprd_dr")
     mdl.set_time_limit(time_limit)
     mdl.context.solver.log_output = log_output
+    # Same memory safety net as MILP.py's build_milp: stop gracefully with the
+    # best incumbent instead of letting an unbounded search tree exhaust the
+    # runner's RAM and crash the whole process.
+    mdl.context.cplex_parameters.workmem = 4096
+    mdl.context.cplex_parameters.mip.strategy.file = 3
+    mdl.context.cplex_parameters.mip.limits.treememory = 12000
     arcs = [(i,j) for i in [0]+customers for j in customers+[end] if i != j]
     x = mdl.binary_var_dict(((v,i,j) for v in trucks for i,j in arcs),name="x")
     z = mdl.binary_var_dict(((v,i) for v in trucks for i in customers),name="z")

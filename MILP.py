@@ -187,6 +187,15 @@ def build_milp(
         return build_paper_milp(inst, Model, time_limit or 3600, log_output)
     mdl = Model(name="truck_drone_resupply_pdp")
     mdl.context.cplex_parameters.threads = 8
+    # Safety net: an unbounded search tree previously exhausted the whole
+    # runner's RAM on 15+ customer instances, crashing the process before any
+    # incumbent could be returned (unlike a time limit, which stops cleanly
+    # and keeps the best solution found). Compressed node files on disk let
+    # CPLEX keep searching well past in-RAM capacity; the tree-memory ceiling
+    # (comfortably below a 16GB runner) makes it stop gracefully instead.
+    mdl.context.cplex_parameters.workmem = 4096
+    mdl.context.cplex_parameters.mip.strategy.file = 3
+    mdl.context.cplex_parameters.mip.limits.treememory = 12000
     if time_limit is not None and time_limit > 0:
         mdl.set_time_limit(time_limit)
     mdl.context.solver.log_output = log_output
