@@ -37,6 +37,7 @@ set(PDP_SOURCES
     src/pdp_schedule.cpp
     src/pdp_search.cpp
     src/pdp_memetic.cpp
+    src/pdp_nsga2.cpp
     src/pdp_ga.cpp
     src/pdp_init.cpp
     src/pdp_localsearch.cpp
@@ -91,10 +92,14 @@ if(BUILD_TESTING)
   target_include_directories(pdp_paper_semantics_test PRIVATE src)
   add_test(NAME pdp_paper_semantics_test COMMAND pdp_paper_semantics_test)
   add_executable(pdp_lsp_capacity_test tests/pdp_lsp_capacity_test.cpp
-      src/pdp_lsp.cpp src/pdp_fitness.cpp src/pdp_schedule.cpp)
+      src/pdp_lsp.cpp src/pdp_fitness.cpp src/pdp_schedule.cpp src/pdp_validation.cpp src/pdp_utils.cpp)
   target_include_directories(pdp_lsp_capacity_test PRIVATE src)
   target_link_libraries(pdp_lsp_capacity_test PRIVATE ortools::ortools)
   add_test(NAME pdp_lsp_capacity_test COMMAND pdp_lsp_capacity_test)
+  add_executable(pdp_nsga2_test tests/pdp_nsga2_test.cpp ${PDP_SOURCES})
+  target_include_directories(pdp_nsga2_test PRIVATE src)
+  target_link_libraries(pdp_nsga2_test PRIVATE ortools::ortools)
+  add_test(NAME pdp_nsga2_test COMMAND pdp_nsga2_test)
 endif()
 
 add_executable(pdp_decode_encoding

@@ -22,6 +22,7 @@
 #include <thread>
 #include <filesystem>
 #include "pdp_memetic.h"
+#include "pdp_nsga2.h"
 #include <algorithm>
 #include <fstream>
 #include <iomanip>
@@ -157,7 +158,7 @@ int main(int argc, char* argv[]) {
     int droneCapacityOverride = 0;
     int workers = std::max(1, int(std::thread::hardware_concurrency()));
     double certificateBound = -1;
-    string algorithm = "adaptive", historyOutput;
+    string algorithm = "adaptive", historyOutput, paretoOutput;
 
     for (int i = 2; i < argc; ++i) {
         string arg = argv[i];
@@ -169,7 +170,7 @@ int main(int argc, char* argv[]) {
              arg == "--run"   || arg == "--time" || arg == "--truck-cap" ||
              arg == "--drones" || arg == "--encoding-output" || arg == "--algorithm" ||
              arg == "--history-output" || arg == "--threads" || arg == "--drone-cap" ||
-             arg == "--certificate-bound") && i + 1 < argc) {
+             arg == "--certificate-bound" || arg == "--pareto-output") && i + 1 < argc) {
             istringstream ss(argv[++i]);
             if      (arg == "--depot") ss >> depotMode;
             else if (arg == "--iter")  ss >> maxIter;
@@ -181,6 +182,7 @@ int main(int argc, char* argv[]) {
             else if (arg == "--encoding-output") encodingOutput = argv[i];
             else if (arg == "--history-output") historyOutput = argv[i];
             else if (arg == "--algorithm") algorithm = argv[i];
+            else if (arg == "--pareto-output") paretoOutput = argv[i];
             else if (arg == "--threads") ss >> workers;
             else if (arg == "--drone-cap") ss >> droneCapacityOverride;
             else if (arg == "--certificate-bound") ss >> certificateBound;
@@ -190,8 +192,9 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (algorithm != "corrected" && algorithm != "adaptive" && algorithm != "memetic" && algorithm != "full") {
-        cerr << "--algorithm must be corrected, adaptive, memetic or full\n"; return 1;
+    if (algorithm != "corrected" && algorithm != "adaptive" && algorithm != "memetic" && algorithm != "full" &&
+        algorithm != "nsga2") {
+        cerr << "--algorithm must be corrected, adaptive, memetic, full or nsga2\n"; return 1;
     }
     if (workers < 1 || droneCapacityOverride < 0) { cerr << "Invalid resource setting\n"; return 1; }
     if (depotMode < 0 || depotMode > 2) {
@@ -305,7 +308,13 @@ int main(int argc, char* argv[]) {
     cfg.max_iter = maxIter;
     TSResult ts;
     ts.iterations_done = 0;
-    if (algorithm == "memetic" || algorithm == "full") {
+    std::vector<ParetoPoint> pareto;
+    if (algorithm == "nsga2") {
+        cout << "[SEARCH] Memetic NSGA-II (f1=C_max, f2=drone flight minutes)\n";
+        NSGA2Config nsga;
+        nsga.population = POP_SIZE;
+        pareto = nsga2Search(data, population, context, cfg, nsga, runNumber * 137);
+    } else if (algorithm == "memetic" || algorithm == "full") {
         cout << "[SEARCH] Memetic GA + shared Tabu/LSP evaluator\n";
         memeticSearch(data, population, context, cfg, runNumber * 137);
     } else {
@@ -313,7 +322,13 @@ int main(int argc, char* argv[]) {
         ts = tabuSearch(data, init_vrp, cfg);
     }
     ts.best_lsp = context.best;
-    ts.best_obj = context.best.objective;
+    if (!pareto.empty()) {
+        // Front members are already validated; its min-C_max end is the single-objective answer.
+        ts.best_lsp.feasible = true;
+        ts.best_lsp.objective = pareto.front().f[0];
+        ts.best_lsp.encoding = pareto.front().encoding;
+    }
+    ts.best_obj = ts.best_lsp.objective;
     if (!historyOutput.empty() && context.checkpoint_best.feasible) {
         auto checkpoint_path = std::filesystem::path(historyOutput).parent_path() / "checkpoint_150_encoding.txt";
         writeEncodingFile(checkpoint_path.string(), decode_solution(context.checkpoint_best.encoding, data, false));
@@ -344,6 +359,33 @@ int main(int argc, char* argv[]) {
             out << '[' << h.first << ',' << h.second << ']';
         }
         out << "]}\n";
+    }
+
+    if (algorithm == "nsga2") {
+        cout << "\n[PARETO FRONT] " << pareto.size() << " non-dominated solutions\n"
+             << "  C_max        drone_minutes\n";
+        for (const auto& p : pareto)
+            cout << "  " << fixed << setprecision(4) << setw(11) << p.f[0] << "  " << setw(12) << p.f[1] << "\n";
+        if (!paretoOutput.empty()) {
+            ofstream out(paretoOutput);
+            out << "cmax,drone_minutes,encoding\n" << std::setprecision(10);
+            for (const auto& p : pareto) {
+                out << p.f[0] << ',' << p.f[1] << ",\"";
+                for (int v = 0; v < int(p.encoding.size()); ++v) {
+                    if (v) out << " | ";
+                    for (const auto& st : p.encoding[v]) {
+                        out << st.node;
+                        if (!st.packages.empty()) {
+                            out << '[';
+                            for (size_t k = 0; k < st.packages.size(); ++k) out << (k ? " " : "") << st.packages[k];
+                            out << ']';
+                        }
+                        out << ' ';
+                    }
+                }
+                out << "\"\n";
+            }
+        }
     }
 
     // ============================================================

@@ -3,6 +3,8 @@
 #include "pdp_utils.h"
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -122,9 +124,23 @@ bool validateSolution(const PDPSolution& solution, const PDPData& data, bool ver
              << " wait<=" << data.allowedWait << "):\n";
     }
 
+    // A 2-leg multi-rendezvous trip is two events sharing (drone_id, trip_id):
+    // depot -> h1 -> h2 -> depot, with no depot return between the legs.
+    map<pair<int,int>, array<const ResupplyEvent*, 2>> chains;
+    for (const auto& ev : solution.resupply_events)
+        if (ev.trip_id >= 0 && (ev.leg_index == 1 || ev.leg_index == 2))
+            chains[{ev.drone_id, ev.trip_id}][ev.leg_index - 1] = &ev;
+    auto chainOf = [&](const ResupplyEvent& ev) -> const array<const ResupplyEvent*, 2>* {
+        auto it = chains.find({ev.drone_id, ev.trip_id});
+        return (ev.trip_id >= 0 && it != chains.end() && it->second[0] && it->second[1]) ? &it->second : nullptr;
+    };
+
     for (const auto& ev : solution.resupply_events) {
         const double truck_wait = max(0.0, ev.drone_arrive_time - ev.truck_arrive_time);
-        const bool enduranceOK = (ev.total_flight_time <= data.droneEndurance + 1e-9);
+        const auto* chain = chainOf(ev);
+        const bool enduranceOK = chain
+            ? ((*chain)[1]->drone_return_time - (*chain)[0]->drone_depart_time <= data.droneEndurance + 1e-9)
+            : (ev.total_flight_time <= data.droneEndurance + 1e-9);
         const bool waitOK = (truck_wait <= data.allowedWait + 1e-9);
         if (verbose) {
             cout << "  Drone " << ev.drone_id << " h=" << ev.resupply_point
@@ -146,15 +162,20 @@ bool validateSolution(const PDPSolution& solution, const PDPData& data, bool ver
             maxRelease = max(maxRelease, packageRelease(data, pkg));
         }
 
+        const auto* chain = chainOf(ev);
+        const bool leg1 = chain && (*chain)[0] == &ev, leg2 = chain && (*chain)[1] == &ev;
         bool nodeOK = data.isCustomer(ev.resupply_point);
-        double flyOut = nodeOK ? data.droneDistMatrix[data.depotIndex][ev.resupply_point] : 0.0;
-        double flyBack = nodeOK ? data.droneDistMatrix[ev.resupply_point][data.depotIndex] : 0.0;
+        int origin = leg2 ? (*chain)[0]->resupply_point : data.depotIndex;
+        double flyOut = nodeOK ? data.droneDistMatrix[origin][ev.resupply_point] : 0.0;
+        double flyBack = (nodeOK && !leg1) ? data.droneDistMatrix[ev.resupply_point][data.depotIndex] : 0.0;
         double expectedArrive = ev.drone_depart_time + flyOut;
         double expectedStart = max(ev.drone_arrive_time, ev.truck_arrive_time);
         double expectedEnd = expectedStart + data.resupplyTime;
         double expectedReturn = expectedEnd + flyBack;
 
-        bool releaseOK = (ev.drone_depart_time + 1e-9 >= maxRelease);
+        // Leg-2 packages are loaded at the depot before leg 1 takes off.
+        double loadedAt = leg2 ? (*chain)[0]->drone_depart_time : ev.drone_depart_time;
+        bool releaseOK = (loadedAt + 1e-9 >= maxRelease);
         bool timingOK =
             idOK && nodeOK &&
             fabs(ev.drone_arrive_time - expectedArrive) <= 0.1 &&
@@ -179,8 +200,10 @@ bool validateSolution(const PDPSolution& solution, const PDPData& data, bool ver
         for (int idx = 1; idx < (int)evs.size(); ++idx) {
             const ResupplyEvent* prev = evs[idx - 1];
             const ResupplyEvent* cur = evs[idx];
+            const auto* chain = chainOf(*cur);
+            bool chainedLeg = chain && (*chain)[0] == prev && (*chain)[1] == cur;
             bool sequenceOK = (cur->drone_depart_time + 1e-9 >=
-                               prev->drone_return_time + data.depotDroneLoadTime);
+                               prev->drone_return_time + (chainedLeg ? 0.0 : data.depotDroneLoadTime));
             if (verbose && !sequenceOK) {
                 cout << "  Drone " << d
                      << " sequence BAD: dep=" << cur->drone_depart_time

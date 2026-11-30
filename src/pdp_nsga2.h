@@ -1,0 +1,39 @@
+#ifndef PDP_NSGA2_H
+#define PDP_NSGA2_H
+#include "pdp_search.h"
+#include "pdp_tabu_main.h"
+#include <array>
+#include <vector>
+
+// Bi-objective: f1 = C_max, f2 = total drone flight minutes (both minimized).
+using Objectives = std::array<double, 2>;
+
+struct ParetoPoint {
+    VRPSolution routes;
+    SolutionEncoding encoding;
+    Objectives f{};
+};
+
+bool dominates(const Objectives& a, const Objectives& b);
+// Fast non-dominated sort (Deb et al. 2002); fronts[0] is the Pareto front.
+std::vector<std::vector<int>> nondominatedSort(const std::vector<Objectives>& f);
+// Crowding distance of each member of `front`, aligned with `front`.
+std::vector<double> crowdingDistance(const std::vector<Objectives>& f, const std::vector<int>& front);
+double droneFlightMinutes(const PDPSolution& solution, const PDPData& data);
+
+struct NSGA2Config {
+    int population = 40;
+    double crossover_rate = 0.9;
+    double mutation_rate = 0.3;
+    int local_search_every = 5;   // generations between memetic (Tabu) refinements
+    int local_search_count = 2;   // rank-0 individuals refined per memetic step
+    int phenotypes_per_routing = 4; // drone-pruned variants decoded per evaluated routing
+    bool verbose = true;
+};
+
+// Memetic NSGA-II over truck routings. Each routing is decoded into several
+// loading phenotypes (CP-SAT min-C_max loading, progressively drone-pruned
+// variants, all-depot loading) so one genotype can contribute trade-off points.
+std::vector<ParetoPoint> nsga2Search(const PDPData& data, const std::vector<SolutionEncoding>& initial,
+                                     SearchContext& context, TSConfig tabu, NSGA2Config config, int seed);
+#endif

@@ -1,5 +1,6 @@
 #include "pdp_lsp.h"
 #include "pdp_fitness.h"
+#include "pdp_validation.h"
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -61,6 +62,10 @@ static int test_chain_preferred_when_faster() {
     // is far worse still (~200+), dominated by each truck's own long travel.
     if (result.objective > 160.0) {
         std::cerr << "Chained objective higher than expected: " << result.objective << '\n';
+        return 1;
+    }
+    if (!validateSolution(decode_solution(result.encoding, data, false), data, false)) {
+        std::cerr << "Independent validator rejected the chained solution\n";
         return 1;
     }
     return 0;
