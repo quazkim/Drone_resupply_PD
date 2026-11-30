@@ -13,8 +13,8 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('directory',type=Path);args=parser.parse_args()
     root=args.directory.resolve();records=[(p,json.loads(p.read_text())) for p in sorted(root.glob('*/*/result.json'))]
     methods=collections.Counter(r['method'] for _,r in records)
-    if methods!={'milp':10,'corrected':10,'adaptive':10,'memetic':10,'full':10}:
-        raise SystemExit(f'Expected the complete 50-run batch, got {dict(methods)}')
+    if methods!={'milp':10,'nsga2':10}:
+        raise SystemExit(f'Expected the complete 20-run batch (MILP + NSGA-II), got {dict(methods)}')
     checked=[]
     oracle={r['instance']:r for _,r in records if r['method']=='milp'}
     for path,record in records:

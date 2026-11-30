@@ -33,11 +33,6 @@ static bool isP(const PDPData& d, int n) {
 static bool isDL(const PDPData& d, int n) {
     return n > 0 && n < d.numNodes && d.nodeTypes[n] == "DL";
 }
-static int findPickup(const PDPData& d, int dl) {
-    for (int p = 1; p < d.numNodes; ++p)
-        if (d.nodeTypes[p] == "P" && d.pairIds[p] == d.pairIds[dl]) return p;
-    return -1;
-}
 
 } // namespace
 

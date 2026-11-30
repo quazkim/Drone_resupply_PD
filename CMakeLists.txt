@@ -36,13 +36,9 @@ set(PDP_SOURCES
     src/pdp_fitness.cpp
     src/pdp_schedule.cpp
     src/pdp_search.cpp
-    src/pdp_memetic.cpp
     src/pdp_nsga2.cpp
-    src/pdp_ga.cpp
     src/pdp_init.cpp
-    src/pdp_localsearch.cpp
     src/pdp_reader.cpp
-    src/pdp_tabu.cpp
     src/pdp_utils.cpp
     src/pdp_validation.cpp
     # TS-ALNS-LSP architecture (new)

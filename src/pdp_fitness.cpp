@@ -43,16 +43,6 @@ static bool containsPackage(const vector<int>& packages, int pkg) {
     return find(packages.begin(), packages.end(), pkg) != packages.end();
 }
 
-static int findPickupForDelivery(const PDPData& data, int dl) {
-    if (dl <= 0 || dl >= data.numNodes) return -1;
-    for (int p = 1; p < data.numNodes; ++p) {
-        if (data.pairIds[p] == data.pairIds[dl] && data.nodeTypes[p] == "P") {
-            return p;
-        }
-    }
-    return -1;
-}
-
 struct DroneTry {
     bool feasible = false;
     int drone_id = -1;
@@ -368,7 +358,7 @@ PDPSolution decode_solution(const SolutionEncoding& encoded, const PDPData& data
                         onboard.insert(i);
                         onboardLoad += packageWeight(data, i);
                     } else if (type == "DL") {
-                        int pickupNode = findPickupForDelivery(data, i);
+                        int pickupNode = data.partnerOf(i);
                         if (pickupNode == -1 || !onboard.count(pickupNode)) {
                             addPenalty(1e4, "Corresponding C2 Pickup package not onboard before C2 Delivery service");
                         } else {
@@ -456,7 +446,7 @@ PDPSolution decode_solution(const SolutionEncoding& encoded, const PDPData& data
                 if (type == "P") {
                     serveBeforeDrone = true;
                 } else if (type == "DL") {
-                    int pickupNode = findPickupForDelivery(data, i);
+                    int pickupNode = data.partnerOf(i);
                     serveBeforeDrone = (pickupNode != -1 && onboard.count(pickupNode) > 0);
                 } else {
                     serveBeforeDrone = (onboard.count(i) > 0 && !currentPkgFromDrone);

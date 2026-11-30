@@ -175,6 +175,20 @@ struct PDPData {
         return (id == depotIndex);
     }
     
+    /**
+     * @brief The other node of a C2 pickup/delivery pair: P -> its DL, DL -> its P.
+     * Returns -1 for C1 customers, the depot, or an unpaired node.
+     */
+    int partnerOf(int n) const {
+        if (!isCustomer(n)) return -1;
+        const string& type = nodeTypes[n];
+        if (type != "P" && type != "DL") return -1;
+        const string want = type == "P" ? "DL" : "P";
+        for (int i = 1; i < numNodes; ++i)
+            if (i != n && pairIds[i] == pairIds[n] && nodeTypes[i] == want) return i;
+        return -1;
+    }
+
     int getDroneCapacity() const {
         if (droneCapacity > 0) return droneCapacity;
         if (numCustomers <= 20) return 2;

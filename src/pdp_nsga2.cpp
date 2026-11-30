@@ -1,6 +1,5 @@
 #include "pdp_nsga2.h"
 #include "pdp_fitness.h"
-#include "pdp_ga.h"
 #include "pdp_lsp.h"
 #include "pdp_validation.h"
 #include <algorithm>
@@ -155,21 +154,6 @@ void mutate(VRPSolution& r, std::mt19937& rng) {
     }
 }
 
-VRPSolution crossover(const VRPSolution& p1, const VRPSolution& p2, int nodes, std::mt19937& rng) {
-    // Route-segment crossover: keep a segment of one truck from p1, fill the rest in p2's order.
-    VRPSolution child(p1.size());
-    std::vector<bool> used(nodes, false);
-    int v = rng() % p1.size();
-    if (!p1[v].empty()) {
-        int a = rng() % p1[v].size(), b = rng() % p1[v].size();
-        if (a > b) std::swap(a, b);
-        for (int k = a; k <= b; ++k) { child[v].push_back(p1[v][k]); used[p1[v][k]] = true; }
-    }
-    for (int w = 0; w < int(p2.size()); ++w)
-        for (int n : p2[w]) if (!used[n]) { child[w].push_back(n); used[n] = true; }
-    return child;
-}
-
 std::string objectiveKey(const Objectives& f) {
     return std::to_string(std::llround(f[0] * 1e4)) + ':' + std::to_string(std::llround(f[1] * 1e4));
 }
@@ -231,6 +215,10 @@ std::vector<ParetoPoint> nsga2Search(const PDPData& data, const std::vector<Solu
 
     std::vector<Individual> batch;
     std::set<std::string> routings;
+    // Screen the initial population with short CP-SAT solves so the budget is
+    // left for evolution and Tabu rather than spent polishing random starts.
+    const double full_lsp_seconds = context.options.lsp_seconds;
+    context.options.lsp_seconds = std::min(full_lsp_seconds, config.init_lsp_seconds);
     for (const auto& enc : initial) {
         if (context.done()) break;
         auto routes = extractVRPSolution(enc);
@@ -239,7 +227,43 @@ std::vector<ParetoPoint> nsga2Search(const PDPData& data, const std::vector<Solu
         decodeVariants(data, routes, context.evaluate(routes, &enc), config.phenotypes_per_routing, batch);
         absorb(batch);
     }
+    context.options.lsp_seconds = full_lsp_seconds;
     if (pool.empty()) return archive;
+
+    // Memetic step: Tabu (single-objective, C_max) gets a fixed share of the
+    // wall clock. It runs whenever its share falls behind, so it also fires
+    // in the middle of long generations on large instances.
+    const double total_seconds = context.elapsed() + context.remaining();
+    const double tabu_call_seconds = std::max(config.local_search_min_seconds,
+                                              config.local_search_call_fraction * total_seconds);
+    double tabu_seconds = 0.0;
+    int tabu_calls = 0;
+    std::vector<Individual>* current_population = nullptr;
+    auto tabuDue = [&]() {
+        return !context.done() && tabu_seconds < config.local_search_share * context.elapsed();
+    };
+    auto refine = [&]() {
+        // Alternate starts: the min-C_max end of the archive (intensify the f1
+        // extreme), then a random rank-0 member (push other parts of the front).
+        auto extreme = std::min_element(archive.begin(), archive.end(),
+                                        [](const auto& a, const auto& b) { return a.f[0] < b.f[0]; });
+        const VRPSolution* start = &extreme->routes; // archive is non-empty once pool is
+        if (tabu_calls % 2 == 1 && current_population) {
+            std::vector<int> elite;
+            for (int i = 0; i < int(current_population->size()); ++i)
+                if ((*current_population)[i].rank == 0) elite.push_back(i);
+            if (!elite.empty()) start = &(*current_population)[elite[rng() % elite.size()]].routes;
+        }
+        const VRPSolution from = *start; // archive may change while Tabu runs
+        const double began = context.elapsed();
+        tabu.context = &context; tabu.verbose = false; tabu.seed = seed + 7919 * ++tabu_calls;
+        tabu.time_limit_sec = std::min(tabu_call_seconds, context.remaining());
+        auto improved = tabuSearch(data, from, tabu);
+        decodeVariants(data, improved.best_vrp, improved.best_lsp, config.phenotypes_per_routing, batch);
+        absorb(batch);
+        tabu_seconds += context.elapsed() - began;
+    };
+    while (tabuDue()) refine();
 
     Objectives ref{0.0, 0.0};
     for (const auto& ind : pool) for (int m = 0; m < 2; ++m) ref[m] = std::max(ref[m], ind.f[m]);
@@ -254,15 +278,17 @@ std::vector<ParetoPoint> nsga2Search(const PDPData& data, const std::vector<Solu
     };
     std::uniform_real_distribution<double> coin(0.0, 1.0);
 
+    current_population = &population;
     for (int generation = 1; !context.done(); ++generation) {
         pool = population;
         int produced = 0, attempts = 0;
         while (produced < config.population && attempts < 20 * config.population && !context.done()) {
+            while (tabuDue()) refine();
             ++attempts;
             const Individual& p1 = tournament();
             const Individual& p2 = tournament();
             VRPSolution child = coin(rng) < config.crossover_rate
-                ? crossover(p1.routes, p2.routes, data.numNodes, rng) : p1.routes;
+                ? routeSegmentCrossover(p1.routes, p2.routes, data.numNodes, rng) : p1.routes;
             if (coin(rng) < config.mutation_rate) mutate(child, rng);
             repairC2Pairs(child, data);
             if (!validRouting(data, child)) continue;
@@ -270,31 +296,14 @@ std::vector<ParetoPoint> nsga2Search(const PDPData& data, const std::vector<Solu
             absorb(batch);
             ++produced;
         }
-        if (config.local_search_every > 0 && generation % config.local_search_every == 0) {
-            std::vector<int> elite;
-            for (int i = 0; i < int(population.size()); ++i) if (population[i].rank == 0) elite.push_back(i);
-            std::shuffle(elite.begin(), elite.end(), rng);
-            // Always refine the min-C_max extreme: Tabu is single-objective (f1), so it pushes that end.
-            auto extreme = std::min_element(elite.begin(), elite.end(), [&](int a, int b) {
-                return population[a].f[0] < population[b].f[0];
-            });
-            if (extreme != elite.end()) std::iter_swap(elite.begin(), extreme);
-            for (int j = 0; j < int(elite.size()) && j < config.local_search_count && !context.done(); ++j) {
-                tabu.context = &context; tabu.verbose = false; tabu.seed = seed + generation * 31 + j;
-                tabu.time_limit_sec = std::min(2.0, context.remaining());
-                tabu.max_iter = 15;
-                auto improved = tabuSearch(data, population[elite[j]].routes, tabu);
-                decodeVariants(data, improved.best_vrp, improved.best_lsp, config.phenotypes_per_routing, batch);
-                absorb(batch);
-            }
-        }
         population = environmentalSelection(std::move(pool), config.population);
         if (config.verbose) {
             double best_f1 = INFINITY, best_f2 = INFINITY;
             for (const auto& p : archive) { best_f1 = std::min(best_f1, p.f[0]); best_f2 = std::min(best_f2, p.f[1]); }
             std::cout << "[NSGA2] gen=" << generation << " elapsed=" << std::fixed << std::setprecision(2)
                       << context.elapsed() << " front=" << archive.size() << " min_Cmax=" << best_f1
-                      << " min_drone=" << best_f2 << " HV=" << hypervolume(archive, ref) << '\n';
+                      << " min_drone=" << best_f2 << " HV=" << hypervolume(archive, ref)
+                      << " tabu_calls=" << tabu_calls << " tabu_s=" << tabu_seconds << '\n';
         }
     }
 

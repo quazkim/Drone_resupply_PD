@@ -186,7 +186,11 @@ bool validateSolution(const PDPSolution& solution, const PDPData& data, bool ver
         if (verbose) {
             cout << "  Drone " << ev.drone_id
                  << " timing=" << (timingOK ? "OK" : "BAD")
-                 << " release=" << (releaseOK ? "OK" : "BAD") << "\n";
+                 << " release=" << (releaseOK ? "OK" : "BAD");
+            if (!releaseOK)
+                cout << setprecision(9) << " (loaded=" << loadedAt << " < release=" << maxRelease
+                     << (chain ? ", chain leg" : "") << ")" << setprecision(1);
+            cout << "\n";
         }
         if (!releaseOK || !timingOK) ok = false;
     }

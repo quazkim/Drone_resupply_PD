@@ -1,7 +1,6 @@
 #include "pdp_tabu_main.h"
 #include "pdp_lb.h"
 #include "pdp_alns.h"
-#include "pdp_fitness.h"
 
 #include <algorithm>
 #include <chrono>
@@ -29,14 +28,6 @@ struct Candidate {
     bool tabu;
 };
 
-static int partner(const PDPData& d, int n) {
-    if (d.nodeTypes[n] != "P" && d.nodeTypes[n] != "DL") return -1;
-    for (int i = 1; i < d.numNodes; ++i)
-        if (i != n && d.pairIds[i] == d.pairIds[n] &&
-            ((d.nodeTypes[n] == "P" && d.nodeTypes[i] == "DL") ||
-             (d.nodeTypes[n] == "DL" && d.nodeTypes[i] == "P"))) return i;
-    return -1;
-}
 static string keyFor(const char* type, int a, int b) {
     return string(type) + ':' + to_string(a) + ':' + to_string(b);
 }
@@ -86,7 +77,7 @@ static vector<Candidate> neighborhood(const PDPData& d, const VRPSolution& curre
                 add(std::move(child), key, key);
             }
             if (!pair_moves || d.nodeTypes[n] != "P") continue;
-            const int dl = partner(d,n);
+            const int dl = d.partnerOf(n);
             if (dl < 0) continue;
             auto partial = current;
             partial[v].erase(remove_if(partial[v].begin(), partial[v].end(),
@@ -101,7 +92,7 @@ static vector<Candidate> neighborhood(const PDPData& d, const VRPSolution& curre
                     }
             for (int w = v + 1; w < int(current.size()); ++w)
                 for (int other : current[w]) if (d.nodeTypes[other] == "P") {
-                    int other_dl = partner(d,other); if (other_dl < 0) continue;
+                    int other_dl = d.partnerOf(other); if (other_dl < 0) continue;
                     auto child = current;
                     for (auto& r : child) for (int& node : r) {
                         if (node == n) node = other;
@@ -115,31 +106,6 @@ static vector<Candidate> neighborhood(const PDPData& d, const VRPSolution& curre
         }
     }
     return pool;
-}
-
-VRPSolution waitingDrivenEscape(const PDPData& d, const VRPSolution& routes,
-                                  const LSPResult& solution, int count, mt19937& rng) {
-    auto decoded = decode_solution(solution.encoding, d, false);
-    vector<pair<double,int>> scores;
-    for (const auto& ev : decoded.resupply_events) {
-        double wait = max(0.0, ev.drone_arrive_time - ev.truck_arrive_time);
-        for (int n : ev.customer_ids) scores.emplace_back(wait + 0.01*d.readyTimes[n], n);
-    }
-    if (scores.empty()) return repairRegret2Insert(d, destroyRelatedRemoval(d,routes,count,rng),rng);
-    sort(scores.rbegin(),scores.rend());
-    unordered_set<int> removed;
-    for (const auto& item : scores) {
-        removed.insert(item.second);
-        int other = partner(d,item.second); if (other > 0) removed.insert(other);
-        if (int(removed.size()) >= count) break;
-    }
-    DestroyResult destroyed{routes,{}};
-    for (auto& route : destroyed.partial)
-        route.erase(remove_if(route.begin(),route.end(),[&](int n) {
-            if (!removed.count(n)) return false;
-            destroyed.removed.push_back(n); return true;
-        }),route.end());
-    return repairRegret2Insert(d,destroyed,rng);
 }
 
 TSResult tabuSearch(const PDPData& data, const VRPSolution& initial, const TSConfig& cfg) {
@@ -160,13 +126,6 @@ TSResult tabuSearch(const PDPData& data, const VRPSolution& initial, const TSCon
     ALNSWeights weights;
     for (; iterations < cfg.max_iter && !finished(); ++iterations) {
         int focus = findLastTruckByLB(data,current);
-        if (context.options.critical && current_result.feasible) {
-            auto actual = decode_solution(current_result.encoding,data,false);
-            double latest = -1;
-            for (const auto& tr : actual.truck_details) if (tr.completion_time > latest) {
-                latest = tr.completion_time; focus = tr.truck_id;
-            }
-        }
         auto candidates = neighborhood(data,current,tabu,iterations,cfg.pair_moves,focus);
         shuffle(candidates.begin(), candidates.end(), rng);
         stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a,const Candidate& b) {
@@ -207,11 +166,8 @@ TSResult tabuSearch(const PDPData& data, const VRPSolution& initial, const TSCon
         if (stagnant >= cfg.eta_max && !finished()) {
             const int count = max(2,int(data.numCustomers*(0.15+0.2*(rng()%100)/100.0)));
             for (int attempt = 0; attempt < cfg.n_alns_escape && !finished(); ++attempt) {
-                if (context.options.critical && attempt == 0) ++context.waiting_escapes;
                 int destroy = weights.selectDestroy(rng), repair = weights.selectRepair(rng);
-                auto route = context.options.critical && attempt == 0
-                    ? waitingDrivenEscape(data,best_routes,best,count,rng)
-                    : alnsIteration(data,best_routes,weights,destroy,repair,count,rng);
+                auto route = alnsIteration(data,best_routes,weights,destroy,repair,count,rng);
                 auto result = context.evaluate(route, &best.encoding);
                 int score = 0;
                 if (result.feasible && result.objective < zstar - 1e-8) {

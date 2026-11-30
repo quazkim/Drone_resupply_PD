@@ -68,20 +68,6 @@ static bool isDL(const PDPData& d, int n) {
     return d.nodeTypes[n] == "DL";
 }
 
-// Find partner of a C2 node (P→DL or DL→P)
-static int c2Partner(const PDPData& d, int n) {
-    if (n <= 0 || n >= d.numNodes) return -1;
-    bool p_node  = (d.nodeTypes[n] == "P");
-    bool dl_node = (d.nodeTypes[n] == "DL");
-    if (!p_node && !dl_node) return -1;
-    for (int m = 1; m < d.numNodes; ++m) {
-        if (m == n) continue;
-        if (d.pairIds[m] != d.pairIds[n]) continue;
-        if (p_node  && d.nodeTypes[m] == "DL") return m;
-        if (dl_node && d.nodeTypes[m] == "P")  return m;
-    }
-    return -1;
-}
 
 // Remove a set of customers from routes (handles C2 pairs: remove both P and DL together)
 // Returns: partial routes + actual removed customers
@@ -92,7 +78,7 @@ static DestroyResult removeFromRoutes(const PDPData& data,
     vector<bool> remove_flag(data.numNodes, false);
     for (int n : to_remove_raw) {
         remove_flag[n] = true;
-        int partner = c2Partner(data, n);
+        int partner = data.partnerOf(n);
         if (partner > 0) remove_flag[partner] = true;
     }
 
@@ -247,7 +233,7 @@ static InsertPos findBestInsert(const PDPData& data, VRPSolution& partial, int n
     InsertPos best{-1, -1, 1e18};
 
     bool is_p = isP(data, n);
-    int partner = c2Partner(data, n);
+    int partner = data.partnerOf(n);
 
     for (int v = 0; v < static_cast<int>(partial.size()); ++v) {
         const auto& route = partial[v];
@@ -300,7 +286,7 @@ static InsertPos findBestInsert(const PDPData& data, VRPSolution& partial, int n
 static void insertCustomer(const PDPData& data, VRPSolution& partial, int n) {
     bool is_p  = isP(data, n);
     bool is_dl = isDL(data, n);
-    int partner = c2Partner(data, n);
+    int partner = data.partnerOf(n);
 
     if (is_dl) {
         // Partner P must already be in the route (inserted first), skip if not
@@ -349,7 +335,7 @@ VRPSolution repairGreedyInsert(const PDPData& data,
     for (int n : removed) {
         if (isDL(data, n)) {
             // Check if P already in order
-            int p = c2Partner(data, n);
+            int p = data.partnerOf(n);
             bool p_in_order = false;
             for (int x : order) if (x == p) { p_in_order = true; break; }
             if (!p_in_order) order.push_back(n);
@@ -381,7 +367,7 @@ VRPSolution repairRegret2Insert(const PDPData& data,
     // Add standalone DL (without corresponding P already in uninserted)
     for (int n : dr.removed) {
         if (isDL(data, n)) {
-            int p = c2Partner(data, n);
+            int p = data.partnerOf(n);
             bool p_in_ui = false;
             for (int x : uninserted) if (x == p) { p_in_ui = true; break; }
             if (!p_in_ui) uninserted.push_back(n);

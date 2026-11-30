@@ -25,8 +25,10 @@ struct NSGA2Config {
     int population = 40;
     double crossover_rate = 0.9;
     double mutation_rate = 0.3;
-    int local_search_every = 5;   // generations between memetic (Tabu) refinements
-    int local_search_count = 2;   // rank-0 individuals refined per memetic step
+    double local_search_share = 0.5;          // fraction of wall time given to Tabu refinement
+    double local_search_call_fraction = 0.05; // one Tabu call = this fraction of the total budget...
+    double local_search_min_seconds = 3.0;    // ...but at least this many seconds
+    double init_lsp_seconds = 0.5;            // CP-SAT cap while screening the initial population
     int phenotypes_per_routing = 4; // drone-pruned variants decoded per evaluated routing
     bool verbose = true;
 };

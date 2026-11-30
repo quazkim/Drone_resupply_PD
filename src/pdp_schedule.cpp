@@ -104,6 +104,10 @@ bool retimeFixedDroneSchedule(SolutionEncoding& enc, const PDPData& data) {
                 // handover finishes -- no depot return, no reload in between.
                 edge(sorties[i].event, sorties[i + 1].event,
                      sorties[i].fly + data.resupplyTime);
+                // Both payloads are loaded at the depot before leg 1 takes off,
+                // so leg 2's release dates also bound leg 1's launch.
+                for (int pkg : enc[sorties[i + 1].truck][sorties[i + 1].stop].packages)
+                    edge(0, sorties[i].event, data.readyTimes[pkg]);
                 chainLeg1Keys.insert({sorties[i].truck, sorties[i].stop});
             } else {
                 return false; // bounded to at most 2 legs per trip

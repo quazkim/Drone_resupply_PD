@@ -174,7 +174,7 @@ def main():
     parser.add_argument('--jobs',type=int,default=8)
     parser.add_argument('--solver',type=Path,default=ROOT/'pdp_solver')
     parser.add_argument('--cplex-runner',type=Path,default=ROOT/'build-benchmark'/'cplex_benchmark_driver')
-    parser.add_argument('--methods',nargs='+',default=['corrected','adaptive','memetic','full'])
+    parser.add_argument('--methods',nargs='+',default=['nsga2'])
     args=parser.parse_args();args.output=args.output.resolve()
     if args.jobs*args.threads>len(os.sched_getaffinity(0)):raise SystemExit('Requested CPU threads exceed available affinity')
     prepare(args)

@@ -16,11 +16,9 @@
 
 struct TSConfig {
     int max_iter          = 100000; // safety cap on iterations (termination via time_limit_sec)
-    int no_improve_limit  = 500;    // iters without global improvement → force restart [paper §4.4.4]
     int eta_max           = 150;    // iters without improvement → ALNS escape [Sacramento+ 2019]
     int n_alns_escape     = 5;      // ALNS attempts per escape event [Ropke & Pisinger 2006]
     // phi_max removed: φ = stagnation/eta_max grows naturally to 1.0 [paper §4.3.2]
-    double cutoff_eps     = 0.5;    // ε: only accept LSP if < z*−ε [paper §4.3.2]
     double time_limit_sec = 150.0;  // total TS wall-clock budget [paper §5.2: 2.5min small, 60min large]
     double lsp_cutoff     = 3.0;    // CP-SAT time limit per LSP call (seconds)
     int seed              = 42;
@@ -36,9 +34,6 @@ struct TSResult {
     double      best_obj;
     int         iterations_done;
 };
-
-VRPSolution waitingDrivenEscape(const PDPData& data, const VRPSolution& routes,
-                                 const LSPResult& solution, int count, std::mt19937& rng);
 
 // Run TS-ALNS-LSP solver
 // Layer 0 (init) must be done before calling this; pass the starting VRPSolution.

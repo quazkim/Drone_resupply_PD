@@ -1,14 +1,15 @@
 /**
  * @file main.cpp
- * @brief Entry point for TS-ALNS-LSP solver (3-layer architecture).
+ * @brief Entry point for the memetic NSGA-II solver.
  *
- * Layer 0: GA init population → best SolutionEncoding → extractVRPSolution
- * Layer 1: Tabu Search on VRPSolution (routing only), ALNS escape
- * Layer 2: CP-SAT LSP evaluates each candidate routing (loading)
+ * Layer 0: structured initial population (pdp_init)
+ * Layer 1: NSGA-II over truck routings (f1 = C_max, f2 = drone flight minutes);
+ *          short Tabu/ALNS runs refine rank-0 routings (memetic step)
+ * Layer 2: CP-SAT LSP decodes each routing into a loading plan
  *
  * Usage: ./pdp_solver <instance_file> [options]
  *   --depot 0|1|2   depot mode (1=border default for bundled instances)
- *   --iter N        optional TS iteration cap (default INT_MAX; time limit binds)
+ *   --iter N        iteration cap per Tabu refinement (default: none, time binds)
  *   --lsp T         CP-SAT time limit per call in seconds (default 3.0)
  *   --run K         run number / random seed
  *   --time T        total time limit in seconds
@@ -21,7 +22,6 @@
 #include <cmath>
 #include <thread>
 #include <filesystem>
-#include "pdp_memetic.h"
 #include "pdp_nsga2.h"
 #include <algorithm>
 #include <fstream>
@@ -33,10 +33,9 @@
 #include <string>
 #include <utility>
 
-#include "pdp_ga.h"         // extractCustomerRoutes
 #include "pdp_init.h"       // initStructuredPopulationPDP
 #include "pdp_reader.h"
-#include "pdp_tabu_main.h"  // tabuSearch, TSConfig, TSResult
+#include "pdp_tabu_main.h"  // TSConfig (memetic refinement)
 #include "pdp_types.h"
 #include "pdp_utils.h"
 #include "pdp_validation.h"
@@ -158,7 +157,7 @@ int main(int argc, char* argv[]) {
     int droneCapacityOverride = 0;
     int workers = std::max(1, int(std::thread::hardware_concurrency()));
     double certificateBound = -1;
-    string algorithm = "adaptive", historyOutput, paretoOutput;
+    string algorithm = "nsga2", historyOutput, paretoOutput;
 
     for (int i = 2; i < argc; ++i) {
         string arg = argv[i];
@@ -192,9 +191,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (algorithm != "corrected" && algorithm != "adaptive" && algorithm != "memetic" && algorithm != "full" &&
-        algorithm != "nsga2") {
-        cerr << "--algorithm must be corrected, adaptive, memetic, full or nsga2\n"; return 1;
+    if (algorithm != "nsga2") {
+        cerr << "--algorithm: only nsga2 is available\n"; return 1;
     }
     if (workers < 1 || droneCapacityOverride < 0) { cerr << "Invalid resource setting\n"; return 1; }
     if (depotMode < 0 || depotMode > 2) {
@@ -240,23 +238,23 @@ int main(int argc, char* argv[]) {
 
     const string depotNames[] = {"center", "border", "outside"};
     cout << "\n+========================================================+\n"
-         << "|        PDP SOLVER -- TS-ALNS-LSP (CP-SAT)             |\n"
+         << "|        PDP SOLVER -- MEMETIC NSGA-II + CP-SAT LSP      |\n"
          << "+========================================================+\n"
          << "Instance : " << instanceFile << "\n"
          << "Depot    : " << depotNames[depotMode] << "\n"
-         << "TS iters : " << maxIter << "\n"
+
          << "LSP cut  : " << lspCutoff << " s\n"
          << "Time lim : " << timeLimit << " s\n\n";
 
     // ============================================================
-    // Layer 0: Init population → extract best VRPSolution
+    // Layer 0: Init population
     // ============================================================
-    const int POP_SIZE = isSmall ? 40 : 60;  // [Vidal HGS 2022] μ=25, μ+λ=65
+    const int POP_SIZE = isSmall ? 40 : 60;
     cout << "[L0] Building init population (size=" << POP_SIZE << ")...\n";
     vector<SolutionEncoding> population =
         initStructuredPopulationPDP(POP_SIZE, data, runNumber);
 
-    // Pick best individual from population using greedy decode
+    // Best directly decoded individual: initial incumbent and summary baseline.
     SolutionEncoding best_init_enc;
     double best_init_cost = numeric_limits<double>::infinity();
     for (const auto& enc : population) {
@@ -266,34 +264,21 @@ int main(int argc, char* argv[]) {
             best_init_enc  = enc;
         }
     }
-    if (best_init_enc.empty()) {
-        // Fallback: take first individual
-        best_init_enc = greedyLoading(data, extractVRPSolution(population[0]));
-        auto fallback = decode_solution(best_init_enc, data, false);
-        if (!fallback.isFeasible) { cerr << "No feasible initial solution\n"; return 2; }
-        best_init_cost = fallback.totalCost;
-    }
-
-    VRPSolution init_vrp = extractVRPSolution(best_init_enc);
     cout << "[L0] Best init C_max=" << fixed << setprecision(2)
          << best_init_cost << "\n\n";
 
     // ============================================================
-    // Layer 1+2: Tabu Search + CP-SAT LSP
+    // Layer 1+2: Memetic NSGA-II + CP-SAT LSP
     // ============================================================
+    // Tabu settings used by the memetic refinement step.
     TSConfig cfg;
     cfg.lsp_cutoff = lspCutoff;
-    cfg.seed       = runNumber * 137;
-    cfg.verbose    = true;
-
-    // [V3] Adaptive parameters based on problem size
     cfg.eta_max = isSmall ? 150 : 200;
     if (data.numCustomers >= 18 && cfg.lsp_cutoff < 5.0)
         cfg.lsp_cutoff = 5.0;
+    cfg.max_iter = maxIter;
 
     SearchOptions options;
-    options.cache = options.warm = options.adaptive = algorithm != "corrected";
-    options.critical = algorithm == "full";
     options.lsp_seconds = cfg.lsp_cutoff;
     options.certificate_bound = certificateBound;
     SearchContext context(data, options, t_start, timeLimit);
@@ -303,32 +288,21 @@ int main(int argc, char* argv[]) {
         initial.encoding = best_init_enc; initial.status = "INITIAL_VERIFIED";
         context.consider(initial);
     }
-    cfg.context = &context;
-    cfg.time_limit_sec = context.remaining();
-    cfg.max_iter = maxIter;
-    TSResult ts;
-    ts.iterations_done = 0;
-    std::vector<ParetoPoint> pareto;
-    if (algorithm == "nsga2") {
-        cout << "[SEARCH] Memetic NSGA-II (f1=C_max, f2=drone flight minutes)\n";
-        NSGA2Config nsga;
-        nsga.population = POP_SIZE;
-        pareto = nsga2Search(data, population, context, cfg, nsga, runNumber * 137);
-    } else if (algorithm == "memetic" || algorithm == "full") {
-        cout << "[SEARCH] Memetic GA + shared Tabu/LSP evaluator\n";
-        memeticSearch(data, population, context, cfg, runNumber * 137);
-    } else {
-        cout << "[SEARCH] Tabu/LSP algorithm=" << algorithm << "\n";
-        ts = tabuSearch(data, init_vrp, cfg);
-    }
-    ts.best_lsp = context.best;
+
+    cout << "[SEARCH] Memetic NSGA-II (f1=C_max, f2=drone flight minutes)\n";
+    NSGA2Config nsga;
+    nsga.population = POP_SIZE;
+    std::vector<ParetoPoint> pareto =
+        nsga2Search(data, population, context, cfg, nsga, runNumber * 137);
+
+    // The front's min-C_max end is the single-objective answer; fall back to
+    // the best incumbent if the front came back empty.
+    LSPResult best = context.best;
     if (!pareto.empty()) {
-        // Front members are already validated; its min-C_max end is the single-objective answer.
-        ts.best_lsp.feasible = true;
-        ts.best_lsp.objective = pareto.front().f[0];
-        ts.best_lsp.encoding = pareto.front().encoding;
+        best.feasible = true;
+        best.objective = pareto.front().f[0];
+        best.encoding = pareto.front().encoding;
     }
-    ts.best_obj = ts.best_lsp.objective;
     if (!historyOutput.empty() && context.checkpoint_best.feasible) {
         auto checkpoint_path = std::filesystem::path(historyOutput).parent_path() / "checkpoint_150_encoding.txt";
         writeEncodingFile(checkpoint_path.string(), decode_solution(context.checkpoint_best.encoding, data, false));
@@ -343,15 +317,14 @@ int main(int argc, char* argv[]) {
             << ",\"checkpoint_seconds\":150,\"checkpoint_objective\":";
         if (std::isfinite(checkpoint)) out << checkpoint; else out << "null";
         out << ",\"objective\":";
-        if (std::isfinite(ts.best_obj)) out << ts.best_obj; else out << "null";
+        if (std::isfinite(best.objective)) out << best.objective; else out << "null";
         out << ",\"evaluations\":" << context.evaluations << ",\"cp_calls\":" << context.cp_calls
             << ",\"cache_hits\":" << context.cache_hits << ",\"fallbacks\":" << context.fallbacks
             << ",\"warm_reuses\":" << context.warm_reuses
             << ",\"adaptive_refinements\":" << context.adaptive_refinements
-            << ",\"waiting_escapes\":" << context.waiting_escapes
             << ",\"threads\":" << workers << ",\"drone_capacity\":" << data.getDroneCapacity()
             << ",\"certificate_bound\":" << certificateBound
-            << ",\"certified_stop\":" << (certificateBound >= 0 && ts.best_obj <= certificateBound + 1e-6 ? "true" : "false")
+            << ",\"certified_stop\":" << (certificateBound >= 0 && best.objective <= certificateBound + 1e-6 ? "true" : "false")
             << ",\"history\":[";
         bool first = true;
         for (const auto& h : context.history) {
@@ -361,7 +334,7 @@ int main(int argc, char* argv[]) {
         out << "]}\n";
     }
 
-    if (algorithm == "nsga2") {
+    {
         cout << "\n[PARETO FRONT] " << pareto.size() << " non-dominated solutions\n"
              << "  C_max        drone_minutes\n";
         for (const auto& p : pareto)
@@ -392,12 +365,12 @@ int main(int argc, char* argv[]) {
     // Results
     // ============================================================
     cout << "\n+========================================================+\n"
-         << "|               TS-ALNS-LSP RESULT                      |\n"
+         << "|               NSGA-II RESULT                          |\n"
          << "+========================================================+\n"
-         << "TS iterations  : " << ts.iterations_done << "\n";
+         << "Pareto points  : " << pareto.size() << "\n";
 
-    if (ts.best_lsp.feasible && !ts.best_lsp.encoding.empty()) {
-        PDPSolution final_sol = decode_solution(ts.best_lsp.encoding, data, false);
+    if (best.feasible && !best.encoding.empty()) {
+        PDPSolution final_sol = decode_solution(best.encoding, data, false);
         bool valid = validateSolution(final_sol, data, /*verbose=*/true);
         double final_obj = valid ? final_sol.totalCost : numeric_limits<double>::infinity();
 
@@ -414,7 +387,7 @@ int main(int argc, char* argv[]) {
         }
 
         cout << "\n[ENCODING]\n";
-        printEncodedSolution(ts.best_lsp.encoding);
+        printEncodedSolution(best.encoding);
 
         cout << "\n[SOLUTION DETAIL]\n";
         print_decoded_routes(final_sol, data);
