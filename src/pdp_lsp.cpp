@@ -227,7 +227,9 @@ LSPResult solveLSP(const PDPData& data,
         }
         chain_wt[s] = wt;
     }
-    for (int s1 = 1; s1 <= total_rs; ++s1) {
+    // Problem statement: a drone trip meets one truck, then returns. Chains stay
+    // available only when maxRendezvousPerTrip is raised explicitly.
+    for (int s1 = 1; s1 <= total_rs && data.maxRendezvousPerTrip >= 2; ++s1) {
         const int node1 = vrp[slot_truck[s1]][slot_pos[s1]];
         for (int s2 = 1; s2 <= total_rs; ++s2) {
             if (s1 == s2) continue;

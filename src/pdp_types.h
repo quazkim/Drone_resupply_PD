@@ -141,6 +141,7 @@ struct PDPData {
     double droneEndurance = 90.0;           // Maximum flight duration (minutes) for range constraint
     double resupplyTime = 5.0;              // Drone-to-truck handover time at rendezvous node (minutes)
     double depotDroneLoadTime = 5.0;        // Drone loading time at depot (minutes)
+    int maxRendezvousPerTrip = 1;           // A drone trip meets one truck, then returns (problem statement)
     double allowedWait = 999999.0;              // Max truck waiting time for drone at rendezvous (minutes)
     bool allowC1CarryAcrossDepot = false;   // Original delivery-only benchmark permits this.
     int lspWorkers = 2;

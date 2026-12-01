@@ -13,7 +13,7 @@
 // truck 1's rendezvous in a single flight. Chaining finishes truck 1's
 // handover well before a second independent trip could (no reload gap
 // in between), which should make the optimizer prefer it.
-static int test_chain_preferred_when_faster() {
+static PDPData chainData() {
     PDPData data;
     data.numCustomers = 2; data.numNodes = 3;
     data.numTrucks = 2; data.numDrones = 1; data.truckCapacity = 5;
@@ -29,7 +29,18 @@ static int test_chain_preferred_when_faster() {
     data.readyTimes = {0, 100, 100}; data.pairIds = {0, 0, 0}; data.demands = {0, 1, 1};
     data.truckDistMatrix = {{0, 50, 51}, {50, 0, 1}, {51, 1, 0}};
     data.droneDistMatrix = {{0, 3, 3}, {3, 0, 1}, {3, 1, 0}};
+    return data;
+}
 
+static const SolutionEncoding chainWarm{
+    {RouteStop(0, {}), RouteStop(1, {1}), RouteStop(0)},
+    {RouteStop(0, {}), RouteStop(2, {2}), RouteStop(0)},
+};
+
+// Opt-in extension (maxRendezvousPerTrip = 2): chaining is allowed and preferred.
+static int test_chain_preferred_when_faster() {
+    PDPData data = chainData();
+    data.maxRendezvousPerTrip = 2;
     SolutionEncoding warm{
         {RouteStop(0, {}), RouteStop(1, {1}), RouteStop(0)},
         {RouteStop(0, {}), RouteStop(2, {2}), RouteStop(0)},
@@ -68,11 +79,34 @@ static int test_chain_preferred_when_faster() {
         std::cerr << "Independent validator rejected the chained solution\n";
         return 1;
     }
+    // Under the problem statement (one truck per drone trip) the same chained
+    // solution must be rejected by the validator.
+    PDPData strict = chainData();
+    if (validateSolution(decode_solution(result.encoding, strict, false), strict, false)) {
+        std::cerr << "Validator accepted a drone trip that meets two trucks\n";
+        return 1;
+    }
+    return 0;
+}
+
+// Default rules: every drone trip meets exactly one truck, so two round trips are used.
+static int test_single_rendezvous_by_default() {
+    PDPData data = chainData();
+    auto result = solveLSP(data, VRPSolution{{1}, {2}}, chainWarm, 10.0);
+    if (!result.feasible) { std::cerr << "Single-rendezvous instance expected feasible\n"; return 1; }
+    for (const auto& route : result.encoding)
+        for (const auto& st : route)
+            if (st.drone_leg == 2) { std::cerr << "Chain produced although maxRendezvousPerTrip=1\n"; return 1; }
+    if (!validateSolution(decode_solution(result.encoding, data, false), data, false)) {
+        std::cerr << "Validator rejected the single-rendezvous solution\n";
+        return 1;
+    }
     return 0;
 }
 
 int main() {
     if (test_chain_preferred_when_faster() != 0) return 1;
+    if (test_single_rendezvous_by_default() != 0) return 1;
 
     PDPData data;
     data.numCustomers=2; data.numNodes=3;

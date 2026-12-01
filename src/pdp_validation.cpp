@@ -134,6 +134,14 @@ bool validateSolution(const PDPSolution& solution, const PDPData& data, bool ver
         auto it = chains.find({ev.drone_id, ev.trip_id});
         return (ev.trip_id >= 0 && it != chains.end() && it->second[0] && it->second[1]) ? &it->second : nullptr;
     };
+    if (data.maxRendezvousPerTrip < 2) {
+        for (const auto& [key, legs] : chains)
+            if (legs[0] && legs[1]) {
+                if (verbose) cout << "  Drone " << key.first << " trip " << key.second
+                                  << " meets 2 trucks in one flight (max 1 rendezvous per trip) ❌\n";
+                ok = false;
+            }
+    }
 
     for (const auto& ev : solution.resupply_events) {
         const double truck_wait = max(0.0, ev.drone_arrive_time - ev.truck_arrive_time);
