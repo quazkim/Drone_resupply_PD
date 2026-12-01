@@ -30,6 +30,10 @@ struct NSGA2Config {
     double local_search_min_seconds = 3.0;    // ...but at least this many seconds
     double init_lsp_seconds = 0.5;            // CP-SAT cap while screening the initial population
     int phenotypes_per_routing = 4; // drone-pruned variants decoded per evaluated routing
+    // Ablation: drop f2 (set it to 0) so selection ranks by C_max alone. The loop
+    // becomes an elitist (mu+lambda) single-objective GA with the same operators,
+    // Tabu share and budget; each routing keeps only its best-C_max phenotype.
+    bool single_objective = false;
     bool verbose = true;
 };
 

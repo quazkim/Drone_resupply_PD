@@ -209,6 +209,15 @@ std::vector<ParetoPoint> nsga2Search(const PDPData& data, const std::vector<Solu
     std::vector<ParetoPoint> archive;
     std::vector<Individual> pool;
     auto absorb = [&](std::vector<Individual>& batch) {
+        if (config.single_objective && !batch.empty()) {
+            // One individual per routing, scored by C_max only.
+            auto best = std::min_element(batch.begin(), batch.end(),
+                                         [](const auto& a, const auto& b) { return a.f[0] < b.f[0]; });
+            Individual keep = std::move(*best);
+            keep.f[1] = 0.0;
+            batch.clear();
+            batch.push_back(std::move(keep));
+        }
         for (auto& ind : batch) { archiveInsert(archive, ind); pool.push_back(std::move(ind)); }
         batch.clear();
     };
@@ -250,8 +259,12 @@ std::vector<ParetoPoint> nsga2Search(const PDPData& data, const std::vector<Solu
         const VRPSolution* start = &extreme->routes; // archive is non-empty once pool is
         if (tabu_calls % 2 == 1 && current_population) {
             std::vector<int> elite;
+            // NSGA-II: a random rank-0 member. Single-objective: ranks are just the
+            // C_max order (one individual per front), so draw from the top quarter.
+            const int max_rank = config.single_objective
+                ? std::max(1, int(current_population->size()) / 4) - 1 : 0;
             for (int i = 0; i < int(current_population->size()); ++i)
-                if ((*current_population)[i].rank == 0) elite.push_back(i);
+                if ((*current_population)[i].rank <= max_rank) elite.push_back(i);
             if (!elite.empty()) start = &(*current_population)[elite[rng() % elite.size()]].routes;
         }
         const VRPSolution from = *start; // archive may change while Tabu runs

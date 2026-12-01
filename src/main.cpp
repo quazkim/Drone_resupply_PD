@@ -13,6 +13,7 @@
  *   --lsp T         CP-SAT time limit per call in seconds (default 3.0)
  *   --run K         run number / random seed
  *   --time T        total time limit in seconds
+ *   --algorithm A   nsga2 (default) or ga: single-objective ablation (f2 = 0)
  *   --truck-cap Q   override truck capacity for experiments
  *   --drones D      override the number of available drones
  *   --check-diverse  evaluate the built-in U_10 multi-trip test fixture
@@ -191,8 +192,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (algorithm != "nsga2") {
-        cerr << "--algorithm: only nsga2 is available\n"; return 1;
+    if (algorithm != "nsga2" && algorithm != "ga") {
+        cerr << "--algorithm: nsga2 or ga (single-objective ablation)\n"; return 1;
     }
     if (workers < 1 || droneCapacityOverride < 0) { cerr << "Invalid resource setting\n"; return 1; }
     if (depotMode < 0 || depotMode > 2) {
@@ -289,9 +290,11 @@ int main(int argc, char* argv[]) {
         context.consider(initial);
     }
 
-    cout << "[SEARCH] Memetic NSGA-II (f1=C_max, f2=drone flight minutes)\n";
     NSGA2Config nsga;
     nsga.population = POP_SIZE;
+    nsga.single_objective = algorithm == "ga";
+    cout << (nsga.single_objective ? "[SEARCH] Memetic GA (single objective C_max; NSGA-II loop with f2 = 0)\n"
+                                   : "[SEARCH] Memetic NSGA-II (f1=C_max, f2=drone flight minutes)\n");
     std::vector<ParetoPoint> pareto =
         nsga2Search(data, population, context, cfg, nsga, runNumber * 137);
 
